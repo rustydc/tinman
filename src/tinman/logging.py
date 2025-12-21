@@ -661,21 +661,17 @@ def log_capture_context(
 
 
 def _node_color(name: str) -> str:
-    """Generate a consistent color for a node name using golden ratio hue spacing.
+    """Generate a consistent color for a node name.
     
     Uses HSL with fixed saturation/lightness and hue based on hash of name.
-    The golden ratio provides good visual separation between adjacent hashes.
     """
     import colorsys
     import hashlib
-    # Use md5 for consistent cross-platform hash, take first 4 bytes as int
-    h_bytes = hashlib.md5(name.encode()).digest()[:4]
-    h_int = int.from_bytes(h_bytes, 'little')
-    # Golden ratio conjugate for good hue distribution
-    phi = 0.618033988749895
-    hue = (h_int * phi) % 1.0
+    # Use md5 for consistent cross-platform hash
+    h_bytes = hashlib.md5(name.encode()).digest()
+    hue = h_bytes[0] / 255.0
     # HLS: hue, lightness, saturation - medium lightness for visibility
-    r, g, b = colorsys.hls_to_rgb(hue, 0.55, 0.75)
+    r, g, b = colorsys.hls_to_rgb(hue, 0.5, 0.5)
     return f"rgb({int(r*255)},{int(g*255)},{int(b*255)})"
 
 

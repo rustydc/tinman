@@ -6,7 +6,7 @@ from typing import Annotated
 
 import pytest
 
-from tinman import In, Out, VirtualClock, FastForwardTimer
+from tinman import In, Out, FastForwardTimer
 from tinman.runtime import run_nodes
 from tinman.logging import (
     LogEntry,
@@ -345,8 +345,7 @@ class TestTimerLogFactory:
 
     def test_install_uninstall(self):
         """Test installing and uninstalling the timer factory."""
-        clock = VirtualClock(start_time=5_000_000_000)  # 5 seconds
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=5_000_000_000)  # 5 seconds
         
         # Initially no timer
         assert get_current_timer() is None
@@ -359,8 +358,7 @@ class TestTimerLogFactory:
 
     def test_logger_uses_timer_time(self):
         """Test that logger calls use the timer's time."""
-        clock = VirtualClock(start_time=10_000_000_000)  # 10 seconds in ns
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=10_000_000_000)  # 10 seconds in ns
         
         # Create a handler that captures records
         captured_records: list[logging.LogRecord] = []
@@ -386,8 +384,7 @@ class TestTimerLogFactory:
 
     def test_logger_uses_timer_time_with_fractional(self):
         """Test timer time with fractional seconds."""
-        clock = VirtualClock(start_time=12_345_678_901)  # ~12.3 seconds
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=12_345_678_901)  # ~12.3 seconds
         
         captured_records: list[logging.LogRecord] = []
         
@@ -411,8 +408,7 @@ class TestTimerLogFactory:
 
     def test_context_manager(self):
         """Test timer_log_context context manager."""
-        clock = VirtualClock(start_time=20_000_000_000)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=20_000_000_000)
         
         assert get_current_timer() is None
         
@@ -441,8 +437,7 @@ class TestTimerLogFactory:
 
     def test_context_manager_restores_on_exception(self):
         """Test that context manager restores factory on exception."""
-        clock = VirtualClock(start_time=1_000_000_000)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=1_000_000_000)
         
         with pytest.raises(ValueError):
             with timer_log_context(timer):
@@ -454,8 +449,7 @@ class TestTimerLogFactory:
 
     def test_log_entry_from_logger_preserves_timer_time(self):
         """Test that LogEntry.from_record preserves timer timestamps from logger."""
-        clock = VirtualClock(start_time=42_000_000_000)  # 42 seconds
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=42_000_000_000)  # 42 seconds
         
         captured_entries: list[LogEntry] = []
         
@@ -479,8 +473,7 @@ class TestTimerLogFactory:
 
     def test_multiple_log_calls_use_current_timer_time(self):
         """Test that advancing the clock affects subsequent log timestamps."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=0)
         
         captured_records: list[logging.LogRecord] = []
         
@@ -497,13 +490,12 @@ class TestTimerLogFactory:
             with timer_log_context(timer):
                 logger.info("At time 0")  # t=0
                 
-                # Manually advance clock (simulating what playback does)
-                # In the new event-driven clock, we directly set _time for testing
-                clock._time = 5_000_000_000  # 5 seconds
+                # Manually advance timer (simulating what playback does)
+                timer._time = 5_000_000_000  # 5 seconds
                 
                 logger.info("At time 5")  # t=5s
                 
-                clock._time = 10_000_000_000  # 10 seconds
+                timer._time = 10_000_000_000  # 10 seconds
                 
                 logger.info("At time 10")  # t=10s
             

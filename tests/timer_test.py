@@ -9,126 +9,8 @@ from tinman.timer import (
     FastForwardTimer,
     ScaledTimer,
     Timer,
-    VirtualClock,
     create_timer,
 )
-
-
-# =============================================================================
-# VirtualClock Tests
-# =============================================================================
-
-
-class TestVirtualClock:
-    """Tests for VirtualClock with event-driven scheduling."""
-
-    def test_initial_time(self) -> None:
-        """Clock starts at specified time."""
-        clock = VirtualClock(start_time=1000)
-        assert clock.now() == 1000
-
-    def test_initial_time_default(self) -> None:
-        """Clock defaults to time 0."""
-        clock = VirtualClock()
-        assert clock.now() == 0
-
-    @pytest.mark.asyncio
-    async def test_schedule_advances_time(self) -> None:
-        """schedule() advances clock to event timestamp."""
-        clock = VirtualClock(start_time=100)
-        await clock.schedule(500)
-        assert clock.now() == 500
-
-    @pytest.mark.asyncio
-    async def test_schedule_no_backwards(self) -> None:
-        """schedule() with earlier time doesn't move clock backwards."""
-        clock = VirtualClock(start_time=500)
-        await clock.schedule(100)
-        assert clock.now() == 500
-
-    @pytest.mark.asyncio
-    async def test_pending_count(self) -> None:
-        """pending_count returns number of waiting events."""
-        clock = VirtualClock()
-        assert clock.pending_count() == 0
-        
-        # Schedule an event but don't await it fully yet
-        async def schedule_and_check():
-            # After this returns, the event has completed
-            await clock.schedule(100)
-        
-        await schedule_and_check()
-        assert clock.pending_count() == 0  # Event completed
-
-    @pytest.mark.asyncio
-    async def test_multiple_events_interleave(self) -> None:
-        """Multiple events scheduled at same time interleave fairly."""
-        clock = VirtualClock(start_time=0)
-        events: list[str] = []
-        
-        async def task_a():
-            await clock.schedule(100)
-            events.append("a1")
-            await clock.schedule(200)
-            events.append("a2")
-        
-        async def task_b():
-            await clock.schedule(100)
-            events.append("b1")
-            await clock.schedule(200)
-            events.append("b2")
-        
-        await asyncio.gather(task_a(), task_b())
-        
-        # Both tasks should interleave - order depends on which schedules first
-        assert len(events) == 4
-        assert set(events) == {"a1", "a2", "b1", "b2"}
-
-    @pytest.mark.asyncio
-    async def test_events_processed_in_timestamp_order(self) -> None:
-        """Events are processed in timestamp order."""
-        clock = VirtualClock(start_time=0)
-        events: list[int] = []
-        
-        async def waiter(ts: int):
-            await clock.schedule(ts)
-            events.append(ts)
-        
-        # Schedule out of order
-        await asyncio.gather(
-            waiter(300),
-            waiter(100),
-            waiter(200),
-        )
-        
-        # Should complete in timestamp order
-        assert events == [100, 200, 300]
-        assert clock.now() == 300
-
-    @pytest.mark.asyncio
-    async def test_flush_wakes_all_pending(self) -> None:
-        """flush() wakes all pending events."""
-        clock = VirtualClock(start_time=0)
-        events: list[int] = []
-        
-        async def waiter(ts: int):
-            await clock.schedule(ts)
-            events.append(ts)
-        
-        # Start tasks that will schedule events
-        tasks = [
-            asyncio.create_task(waiter(300)),
-            asyncio.create_task(waiter(100)),
-            asyncio.create_task(waiter(200)),
-        ]
-        await asyncio.sleep(0)  # Let them schedule
-        
-        # Flush should complete all events
-        await clock.flush()
-        await asyncio.gather(*tasks)
-        
-        assert events == [100, 200, 300]
-        assert clock.pending_count() == 0
 
 
 # =============================================================================
@@ -204,52 +86,64 @@ class TestScaledTimer:
 class TestFastForwardTimer:
     """Tests for FastForwardTimer."""
 
-    def test_time_ns_from_clock(self) -> None:
-        """time_ns returns clock's current time."""
-        clock = VirtualClock(start_time=12345)
-        timer = FastForwardTimer(clock)
+    def test_time_ns_from_start_time(self) -> None:
+        """time_ns returns initial time from start_time."""
+        timer = FastForwardTimer(start_time=12345)
         assert timer.time_ns() == 12345
 
     @pytest.mark.asyncio
     async def test_sleep_schedules_and_completes(self) -> None:
-        """sleep schedules an event and completes when it's processed."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
+        """sleep schedules an event and completes when driver advances time."""
+        timer = FastForwardTimer(start_time=0)
+        driver_spec = timer.driver_node()
+        driver_task = asyncio.create_task(driver_spec.node_fn())
         
-        # In the event-driven model, sleep() schedules and waits
-        await timer.sleep(1.0)  # 1 second = 1_000_000_000 ns
-        
-        # After sleep completes, clock should have advanced
-        assert clock.now() == 1_000_000_000
+        try:
+            # In the event-driven model, sleep() schedules and waits
+            await timer.sleep(1.0)  # 1 second = 1_000_000_000 ns
+            
+            # After sleep completes, clock should have advanced
+            assert timer.time_ns() == 1_000_000_000
+        finally:
+            driver_task.cancel()
+            try:
+                await driver_task
+            except asyncio.CancelledError:
+                pass
 
     @pytest.mark.asyncio
     async def test_sleep_zero_returns_immediately(self) -> None:
         """sleep(0) returns immediately without scheduling."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=0)
         await timer.sleep(0)
-        assert clock.pending_count() == 0
+        assert timer.pending_count() == 0
 
     @pytest.mark.asyncio
     async def test_sleep_until_past_returns_immediately(self) -> None:
         """sleep_until with past time returns immediately."""
-        clock = VirtualClock(start_time=100)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=100)
         await asyncio.wait_for(timer.sleep_until(50), timeout=0.1)
 
     @pytest.mark.asyncio
     async def test_sleep_until_future_schedules(self) -> None:
         """sleep_until with future time schedules event."""
-        clock = VirtualClock(start_time=100)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=100)
+        driver_spec = timer.driver_node()
+        driver_task = asyncio.create_task(driver_spec.node_fn())
         
-        await timer.sleep_until(500)
-        assert clock.now() == 500
+        try:
+            await timer.sleep_until(500)
+            assert timer.time_ns() == 500
+        finally:
+            driver_task.cancel()
+            try:
+                await driver_task
+            except asyncio.CancelledError:
+                pass
 
     def test_conforms_to_protocol(self) -> None:
         """FastForwardTimer conforms to Timer protocol."""
-        clock = VirtualClock()
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer()
         assert isinstance(timer, Timer)
 
 
@@ -264,22 +158,25 @@ class TestPeriodic:
     @pytest.mark.asyncio
     async def test_periodic_yields_timestamps(self) -> None:
         """periodic yields timestamps at intervals (event-driven)."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
-
-        timestamps: list[int] = []
-
-        async def collector() -> None:
-            async for t in timer.periodic(1.0):
-                timestamps.append(t)
-                if len(timestamps) >= 3:
-                    break
-
-        # In event-driven mode, the collector drives itself
-        await collector()
-
-        assert timestamps == [1_000_000_000, 2_000_000_000, 3_000_000_000]
-        assert clock.now() == 3_000_000_000
+        timer = FastForwardTimer(start_time=0)
+        driver_spec = timer.driver_node()
+        driver_task = asyncio.create_task(driver_spec.node_fn())
+        try:
+            timestamps: list[int] = []
+            async def collector() -> None:
+                async for t in timer.periodic(1.0):
+                    timestamps.append(t)
+                    if len(timestamps) >= 3:
+                        break
+            await collector()
+            assert timestamps == [1_000_000_000, 2_000_000_000, 3_000_000_000]
+            assert timer.time_ns() == 3_000_000_000
+        finally:
+            driver_task.cancel()
+            try:
+                await driver_task
+            except asyncio.CancelledError:
+                pass
 
 
 # =============================================================================
@@ -300,16 +197,16 @@ class TestCreateTimer:
         timer = create_timer(speed=2.0)
         assert isinstance(timer, ScaledTimer)
 
-    def test_inf_speed_requires_clock(self) -> None:
-        """speed=inf without clock raises ValueError."""
-        with pytest.raises(ValueError, match="requires a VirtualClock"):
-            create_timer(speed=float("inf"))
-
-    def test_inf_speed_with_clock(self) -> None:
-        """speed=inf with clock creates FastForwardTimer."""
-        clock = VirtualClock()
-        timer = create_timer(speed=float("inf"), clock=clock)
+    def test_inf_speed_creates_fast_forward_timer(self) -> None:
+        """speed=inf creates FastForwardTimer."""
+        timer = create_timer(speed=float("inf"))
         assert isinstance(timer, FastForwardTimer)
+
+    def test_inf_speed_with_start_time(self) -> None:
+        """speed=inf with start_time creates FastForwardTimer with that time."""
+        timer = create_timer(speed=float("inf"), start_time=12345)
+        assert isinstance(timer, FastForwardTimer)
+        assert timer.time_ns() == 12345
 
     def test_start_time_passed_to_scaled_timer(self) -> None:
         """start_time is passed to ScaledTimer."""
@@ -330,63 +227,62 @@ class TestTimerIntegration:
     @pytest.mark.asyncio
     async def test_deterministic_ordering(self) -> None:
         """Fast-forward mode ensures deterministic timer/message ordering."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
-        events: list[str] = []
-
-        async def periodic_task() -> None:
-            """Task that logs every 100ms."""
-            count = 0
-            async for t in timer.periodic(0.1):
-                events.append(f"tick@{t // 1_000_000}")
-                count += 1
-                if count >= 5:
-                    break
-
-        # In event-driven mode, the task drives itself
-        await periodic_task()
-
-        # Events should be in timestamp order
-        expected = [
-            "tick@100",
-            "tick@200",
-            "tick@300",
-            "tick@400",
-            "tick@500",
-        ]
-        assert events == expected
+        timer = FastForwardTimer(start_time=0)
+        driver_spec = timer.driver_node()
+        driver_task = asyncio.create_task(driver_spec.node_fn())
+        try:
+            events: list[str] = []
+            async def periodic_task() -> None:
+                count = 0
+                async for t in timer.periodic(0.1):
+                    events.append(f"tick@{t // 1_000_000}")
+                    count += 1
+                    if count >= 5:
+                        break
+            await periodic_task()
+            expected = [
+                "tick@100",
+                "tick@200",
+                "tick@300",
+                "tick@400",
+                "tick@500",
+            ]
+            assert events == expected
+        finally:
+            driver_task.cancel()
+            try:
+                await driver_task
+            except asyncio.CancelledError:
+                pass
 
     @pytest.mark.asyncio
     async def test_multiple_periodic_timers(self) -> None:
         """Multiple periodic timers interleave correctly."""
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
-        events: list[str] = []
-
-        async def fast_ticker() -> None:
-            count = 0
-            async for _t in timer.periodic(0.1):  # 100ms
-                events.append(f"fast@{clock.now() // 1_000_000}")
-                count += 1
-                if count >= 4:
-                    break
-
-        async def slow_ticker() -> None:
-            count = 0
-            async for _t in timer.periodic(0.25):  # 250ms
-                events.append(f"slow@{clock.now() // 1_000_000}")
-                count += 1
-                if count >= 2:
-                    break
-
-        # Run both concurrently - they interleave via schedule()
-        await asyncio.gather(fast_ticker(), slow_ticker())
-
-        # With event-driven clock, events fire when earliest event is processed.
-        # fast schedules at 100, slow at 250.
-        # fast@100 fires, schedules at 200. slow still at 250.
-        # fast@200... but slow also scheduled at 250, and yield might see 250
-        # The exact interleaving depends on scheduling order.
-        # Key invariant: all events complete, clock advances correctly
-        assert len(events) == 6
-        assert clock.now() == 500_000_000
+        timer = FastForwardTimer(start_time=0)
+        driver_spec = timer.driver_node()
+        driver_task = asyncio.create_task(driver_spec.node_fn())
+        try:
+            events: list[str] = []
+            async def fast_ticker() -> None:
+                count = 0
+                async for _t in timer.periodic(0.1):
+                    events.append(f"fast@{timer.time_ns() // 1_000_000}")
+                    count += 1
+                    if count >= 4:
+                        break
+            async def slow_ticker() -> None:
+                count = 0
+                async for _t in timer.periodic(0.25):
+                    events.append(f"slow@{timer.time_ns() // 1_000_000}")
+                    count += 1
+                    if count >= 2:
+                        break
+            await asyncio.gather(fast_ticker(), slow_ticker())
+            assert len(events) == 6
+            assert timer.time_ns() == 500_000_000
+        finally:
+            driver_task.cancel()
+            try:
+                await driver_task
+            except asyncio.CancelledError:
+                pass

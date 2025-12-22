@@ -212,11 +212,10 @@ class TestTimerInjection:
     @pytest.mark.asyncio
     async def test_custom_timer_injected(self):
         """Test that a custom Timer can be provided to run_nodes."""
-        from tinman import Timer, VirtualClock, FastForwardTimer
+        from tinman import Timer, FastForwardTimer
         from tinman.runtime import run_nodes
         
-        clock = VirtualClock(start_time=1000)
-        custom_timer = FastForwardTimer(clock)
+        custom_timer = FastForwardTimer(start_time=1000)
         received_timer = None
         
         async def timed_producer(
@@ -228,7 +227,8 @@ class TestTimerInjection:
             await out.publish("hello")
         
         consumer, results = make_consumer_node("data", 1)
-        await run_nodes([timed_producer, consumer], timer=custom_timer)
+        # Include timer driver node when using FastForwardTimer
+        await run_nodes([custom_timer.driver_node(), timed_producer, consumer], timer=custom_timer)
         
         assert received_timer is custom_timer
     
@@ -257,12 +257,11 @@ class TestTimerInjection:
     @pytest.mark.asyncio
     async def test_timer_sleep_works(self):
         """Test that the injected timer's sleep works with event-driven clock."""
-        from tinman import Timer, VirtualClock, FastForwardTimer
+        from tinman import Timer, FastForwardTimer
         from tinman.runtime import run_nodes
         import asyncio
         
-        clock = VirtualClock(start_time=0)
-        timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=0)
         sleep_completed = False
         time_after_sleep = None
         
@@ -278,7 +277,8 @@ class TestTimerInjection:
             await out.publish("hello")
         
         consumer, _ = make_consumer_node("data", 1)
-        await run_nodes([timed_producer, consumer], timer=timer, clock=clock)
+        # Include timer driver node when using FastForwardTimer
+        await run_nodes([timer.driver_node(), timed_producer, consumer], timer=timer)
         
         assert sleep_completed
         # After sleep(1.0), clock should have advanced to 1 second

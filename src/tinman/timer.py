@@ -10,8 +10,12 @@ Three execution modes are supported:
 Key components:
 - Timer: Protocol that nodes use to access time
 - ScaledTimer: Wall clock with optional speed scaling
-- FastForwardTimer: Virtual clock driven by event queue
-- VirtualClock: Event-driven coordinator for fast-forward mode
+- FastForwardTimer: Virtual time with idle-detection driven advancement
+
+The fast-forward mode uses a technique to detect when the asyncio event loop
+is idle (all tasks suspended). When idle, it advances virtual time to the
+next scheduled event. This allows deterministic replay without explicit
+coordination between tasks.
 """
 
 from __future__ import annotations
@@ -22,7 +26,13 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from time import time_ns
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+import logging
+
+if TYPE_CHECKING:
+    from .runtime import NodeSpec
+
+_log = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -118,109 +128,17 @@ class TimerBase(ABC):
 
 
 # =============================================================================
-# Virtual Clock (event-driven coordinator for fast-forward mode)
+# Scheduled Event (internal to FastForwardTimer)
 # =============================================================================
 
 
 @dataclass(order=True)
 class _ScheduledEvent:
-    """A pending event in the virtual clock's priority queue."""
+    """A pending event in a priority queue."""
 
     timestamp: int
     seq: int = field(compare=True)  # Tiebreaker for stable ordering
     future: asyncio.Future = field(compare=False)
-
-
-class VirtualClock:
-    """Event-driven coordinator for fast-forward playback.
-
-    The clock maintains a priority queue of scheduled events. Each event
-    has a timestamp and an asyncio Future. When schedule() is called,
-    it adds the event to the queue, then pops and wakes the earliest
-    event (which might be itself).
-
-    This creates a self-driving system: each schedule() call advances
-    the clock one step. The chain continues as woken tasks do their
-    work and call schedule() again.
-
-    Events are scheduled by:
-    - FastForwardTimer.sleep_until() - for timer.sleep() calls
-    - PlaybackIn.__anext__() - for message delivery from recorded logs
-
-    This ensures deterministic execution: events are processed in
-    timestamp order, and the clock only moves forward.
-
-    Example:
-        >>> clock = VirtualClock(start_time=1_000_000_000)
-        >>> timer = FastForwardTimer(clock)
-        >>>
-        >>> # Events drive the clock:
-        >>> await timer.sleep(1.0)  # Schedules event at T+1s
-    """
-
-    def __init__(self, start_time: int = 0):
-        self._time: int = start_time
-        self._events: list[_ScheduledEvent] = []
-        self._seq: int = 0
-
-    def now(self) -> int:
-        """Get current virtual time in nanoseconds."""
-        return self._time
-
-    async def schedule(self, timestamp: int) -> None:
-        """Schedule an event at the given timestamp and wait for it.
-
-        The event is added to the priority queue, then we yield to let other
-        tasks schedule their events. After yielding, the earliest event is
-        popped and woken.
-
-        This creates a self-driving clock: each schedule() advances one step,
-        and the woken task will eventually call schedule() again, continuing
-        the chain.
-
-        Args:
-            timestamp: Virtual time (ns) when this event should fire.
-        """
-        # Add ourselves to the queue
-        future: asyncio.Future[None] = asyncio.get_event_loop().create_future()
-        event = _ScheduledEvent(timestamp=timestamp, seq=self._seq, future=future)
-        self._seq += 1
-        heappush(self._events, event)
-
-        # Yield to let other tasks schedule their events
-        await asyncio.sleep(0)
-
-        # Advance one step: pop and wake the earliest event
-        if self._events:
-            earliest = heappop(self._events)
-            self._time = max(self._time, earliest.timestamp)
-            earliest.future.set_result(None)
-
-        # Wait for our turn (might already be done if we were earliest)
-        await future
-
-    def pending_count(self) -> int:
-        """Number of pending events in the queue."""
-        return len(self._events)
-
-    def next_timestamp(self) -> int | None:
-        """Timestamp of next pending event, or None if queue is empty."""
-        return self._events[0].timestamp if self._events else None
-
-    async def flush(self) -> None:
-        """Process all pending events immediately.
-
-        This is useful at the end of playback to ensure any timers scheduled
-        by consumers are fired before the graph shuts down. All events are
-        processed in timestamp order.
-
-        After flush completes, pending_count() will be 0.
-        """
-        while self._events:
-            earliest = heappop(self._events)
-            self._time = max(self._time, earliest.timestamp)
-            earliest.future.set_result(None)
-            await asyncio.sleep(0)  # Let woken task run
 
 
 # =============================================================================
@@ -277,45 +195,150 @@ class ScaledTimer(TimerBase):
 
 
 class FastForwardTimer(TimerBase):
-    """Timer for fast-forward playback using VirtualClock.
+    """Timer for fast-forward playback with idle-detection time advancement.
 
-    All operations delegate to the virtual clock's event queue. Time only
-    advances when events are processed by advance_next().
+    This timer maintains a priority queue of scheduled events. A driver node
+    monitors the asyncio event loop and advances virtual time whenever all
+    tasks are suspended (waiting on sleep_until).
+
+    The idle detection uses asyncio's internal _ready deque to detect when
+    no tasks are immediately runnable. This is a private API but has been
+    stable since Python 3.5.
 
     This ensures deterministic execution order: events are processed
-    in timestamp order across all PlaybackIn channels and timer sleeps.
+    in timestamp order, and virtual time only advances when all tasks
+    have registered their next wake time.
 
-    Args:
-        clock: The VirtualClock instance that coordinates time.
+    Usage:
+        The timer provides a `driver_node()` method that returns a daemon node
+        to be included in the graph. This node advances time when idle.
 
     Example:
-        >>> clock = VirtualClock()
-        >>> timer = FastForwardTimer(clock)
-        >>>
-        >>> # Timer blocks until clock advances
-        >>> await timer.sleep(1.0)
+        >>> timer = FastForwardTimer(start_time=1_000_000_000)
+        >>> # Include timer.driver_node() in your graph's nodes
+        >>> await run_nodes([timer.driver_node(), producer, consumer], timer=timer)
     """
 
-    def __init__(self, clock: VirtualClock):
-        self._clock = clock
+    def __init__(self, start_time: int = 0):
+        self._time: int = start_time
+        self._events: list[_ScheduledEvent] = []
+        self._seq: int = 0
 
     def time_ns(self) -> int:
-        """Get current virtual time from the clock."""
-        return self._clock.now()
+        """Get current virtual time."""
+        return self._time
+
+    def driver_node(self) -> "NodeSpec":
+        """Return a daemon node that drives time advancement.
+        
+        This node should be included in the graph when using FastForwardTimer.
+        It monitors the event loop and advances virtual time when all other
+        tasks are blocked on sleep_until().
+        
+        The node is marked as a daemon, so it will be cancelled when all
+        non-daemon nodes complete.
+        
+        Returns:
+            A NodeSpec for the timer driver daemon node.
+        """
+        from .runtime import NodeSpec
+        
+        async def _timer_driver() -> None:
+            """Daemon node that advances time when loop is idle."""
+            loop = asyncio.get_running_loop()
+            
+            try:
+                while True:
+                    # Wait for the event loop to become idle
+                    await self._wait_for_idle(loop)
+                    
+                    # Advance to next event(s) at the same timestamp
+                    if self._events:
+                        next_time = self._events[0].timestamp
+                        self._time = next_time
+                        
+                        # Wake all events at this timestamp
+                        while self._events and self._events[0].timestamp == next_time:
+                            event = heappop(self._events)
+                            if not event.future.done():
+                                event.future.set_result(None)
+                    else:
+                        # No events pending - yield and check again
+                        # (new events might be added by tasks starting up)
+                        await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                # Clean exit when daemon is cancelled
+                pass
+        
+        return NodeSpec(
+            node_fn=_timer_driver,
+            inputs={},
+            outputs={},
+            all_channels_param=None,
+            timer_param=None,
+            daemon=True,
+            name="_timer_driver",
+        )
+
+    async def _wait_for_idle(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Wait until all other tasks are suspended.
+        
+        Uses the internal _ready deque to detect when no tasks are
+        immediately runnable. The callback re-schedules itself until
+        _ready is empty.
+        """
+        future: asyncio.Future[None] = loop.create_future()
+        
+        def check_idle() -> None:
+            # pylint: disable=protected-access
+            # _ready contains callbacks scheduled with call_soon
+            # When it's empty (aside from our check), all tasks are suspended
+            if loop._ready:  # type: ignore[attr-defined]
+                # Other tasks ready to run - check again next iteration
+                loop.call_soon(check_idle)
+            else:
+                # All tasks suspended - we can advance time
+                if not future.done():
+                    future.set_result(None)
+        
+        loop.call_soon(check_idle)
+        await future
+
+    async def _flush(self) -> None:
+        """Process all pending events immediately."""
+        while self._events:
+            event = heappop(self._events)
+            self._time = max(self._time, event.timestamp)
+            if not event.future.done():
+                event.future.set_result(None)
+            await asyncio.sleep(0)  # Let woken task run
 
     async def sleep(self, seconds: float) -> None:
-        """Schedule an event and wait for clock to reach it."""
+        """Sleep for the specified virtual duration."""
         if seconds <= 0:
             return
         delay_ns = int(seconds * 1_000_000_000)
-        target = self._clock.now() + delay_ns
-        await self._clock.schedule(target)
+        target = self._time + delay_ns
+        await self.sleep_until(target)
 
     async def sleep_until(self, target_ns: int) -> None:
-        """Schedule an event at target time and wait."""
-        if target_ns <= self._clock.now():
+        """Sleep until virtual time reaches target."""
+        if target_ns <= self._time:
             return
-        await self._clock.schedule(target_ns)
+        
+        # Add event to queue
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        event = _ScheduledEvent(timestamp=target_ns, seq=self._seq, future=future)
+        self._seq += 1
+        heappush(self._events, event)
+        
+        # Wait for driver to advance time to our event
+        await future
+
+    def pending_count(self) -> int:
+        """Number of pending events in the queue."""
+        return len(self._events)
 
 
 # =============================================================================
@@ -325,7 +348,6 @@ class FastForwardTimer(TimerBase):
 
 def create_timer(
     speed: float = 1.0,
-    clock: VirtualClock | None = None,
     start_time: int | None = None,
 ) -> TimerBase:
     """Create appropriate timer for the execution mode.
@@ -335,16 +357,15 @@ def create_timer(
             - 1.0: real-time
             - 2.0: 2x speed
             - 0.5: half speed
-            - float('inf'): fast-forward (requires clock)
-        clock: VirtualClock for fast-forward mode. Required if speed=inf.
-        start_time: Initial virtual time for ScaledTimer. If None, uses
-            current wall clock time.
+            - float('inf'): fast-forward
+        start_time: Initial virtual time in nanoseconds. If None, uses
+            current wall clock time (for ScaledTimer) or 0 (for FastForwardTimer).
 
     Returns:
         Timer instance appropriate for the execution mode.
 
     Raises:
-        ValueError: If speed=inf but no clock provided, or speed <= 0.
+        ValueError: If speed <= 0.
 
     Example:
         >>> # Real-time execution
@@ -353,13 +374,10 @@ def create_timer(
         >>> # 2x playback
         >>> timer = create_timer(speed=2.0)
         >>>
-        >>> # Fast-forward with virtual clock
-        >>> clock = VirtualClock()
-        >>> timer = create_timer(speed=float('inf'), clock=clock)
+        >>> # Fast-forward
+        >>> timer = create_timer(speed=float('inf'), start_time=1_000_000_000)
     """
     if speed == float("inf"):
-        if clock is None:
-            raise ValueError("Fast-forward mode (speed=inf) requires a VirtualClock")
-        return FastForwardTimer(clock)
+        return FastForwardTimer(start_time=start_time or 0)
     else:
         return ScaledTimer(speed, start_time)

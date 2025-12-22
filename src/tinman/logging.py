@@ -482,11 +482,10 @@ def install_timer_log_factory(timer: Timer) -> None:
         timer: The Timer instance to use for timestamps.
         
     Example:
-        >>> from tinman import VirtualClock, FastForwardTimer
+        >>> from tinman import FastForwardTimer
         >>> from tinman.logging import install_timer_log_factory
         >>> 
-        >>> clock = VirtualClock(start_time=1000000000000)  # 1 second in ns
-        >>> timer = FastForwardTimer(clock)
+        >>> timer = FastForwardTimer(start_time=1_000_000_000)
         >>> install_timer_log_factory(timer)
         >>> 
         >>> # Now logging uses virtual time

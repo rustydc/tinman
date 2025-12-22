@@ -8,7 +8,7 @@ import pytest
 from .test_utils import StringCodec, make_consumer_node, make_producer_node, make_transform_node
 
 from tinman import In, Out, ObLogReader, get_node_specs, Graph
-from tinman.runtime import run_nodes
+from tinman.runtime import run_nodes, NodeSpec
 from tinman.recording import create_recording_node
 from tinman.playback import create_playback_graph
 
@@ -248,8 +248,12 @@ class TestPlaybackNode:
             Graph.of(consumer), tmp_path, speed=float('inf')
         )
         
-        # Verify playback channels were created
-        assert "recorded_output" in graph._playback_channels
+        # Verify playback nodes were added (playback_recorded_output)
+        node_names = [
+            n.name if isinstance(n, NodeSpec) else n.__name__ 
+            for n in graph.nodes
+        ]
+        assert any(name and "playback_recorded_output" in name for name in node_names)
         # Verify timer was set up
         assert graph.timer is not None
         

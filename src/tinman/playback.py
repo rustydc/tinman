@@ -3,6 +3,14 @@
 This module provides transforms for playing back recorded channel data
 from ObLog files, with support for various playback speeds.
 
+The playback system works by creating producer nodes that read from log files
+and publish to channels with proper timing. Consumers use standard `In[T]`
+channels - they don't know they're receiving playback data.
+
+For fast-forward mode, the FastForwardTimer detects when all tasks are idle
+(waiting on sleep_until) and advances virtual time to the next scheduled event.
+This provides deterministic replay without explicit coordination.
+
 Key functions:
 - create_playback_graph: Create a Graph configured for playback
 - with_playback: Transform to inject playback into an existing graph
@@ -21,114 +29,70 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from time import time_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
 
 from .oblog import Codec, ObLogReader
-from .pubsub import In
+from .pubsub import Out
 from .runtime import NodeSpec, get_node_specs
-from .timer import ScaledTimer, FastForwardTimer, VirtualClock
+from .timer import Timer, ScaledTimer, FastForwardTimer
 
 if TYPE_CHECKING:
     from .launcher import Graph
 
 
-class PlaybackIn[T]:
-    """Input channel that reads from recorded logs with event-driven timing.
-
-    Each PlaybackIn reads from a blog file and schedules events in the
-    VirtualClock. When __anext__ is called, it reads the next message
-    from the log, schedules an event at that message's timestamp, and
-    waits for the clock to process it.
-
-    Multiple PlaybackIn instances (for different channels or different
-    subscribers to the same channel) naturally interleave through the
-    shared clock's priority queue.
-
-    For speed-controlled playback (not fast-forward), timing is handled
-    differently: we use wall-clock delays based on recorded timestamps.
+def _make_playback_node(
+    channel_name: str,
+    codec: Codec,
+    reader: AsyncGenerator[tuple[int, Any], None],
+    start_ts: int | None,
+    end_ts: int | None,
+) -> NodeSpec:
+    """Create a playback producer node for a channel.
     
-    Supports time interval filtering via start_ts and end_ts parameters.
+    The node reads from the log file, waits until the message's timestamp
+    using timer.sleep_until(), then publishes. This works with both
+    ScaledTimer (real-time/scaled playback) and FastForwardTimer (fast-forward).
+    
+    Args:
+        channel_name: Name of the channel to produce.
+        codec: Codec for the channel (used for graph metadata).
+        reader: Async generator yielding (timestamp, item) from ObLogReader.
+        start_ts: Skip records before this timestamp (nanoseconds).
+        end_ts: Stop after this timestamp (nanoseconds).
+    
+    Returns:
+        NodeSpec for the playback producer node.
     """
-
-    def __init__(
-        self,
-        reader: AsyncGenerator[tuple[int, T], None],
-        clock: VirtualClock | None = None,
-        speed: float = float('inf'),
-        start_ts: int | None = None,
-        end_ts: int | None = None,
+    async def playback_producer(
+        out: Annotated[Out, channel_name, codec],
+        timer: Timer,
     ) -> None:
-        """Initialize a playback input channel.
-
-        Args:
-            reader: Async generator yielding (timestamp, item) from ObLogReader.
-            clock: VirtualClock for fast-forward mode (required if speed=inf).
-            speed: Playback speed multiplier (inf = fast-forward).
-            start_ts: Skip records before this timestamp (nanoseconds). None means
-                      start from the beginning.
-            end_ts: Stop after this timestamp (nanoseconds). None means play to end.
-        """
-        self._reader = reader
-        self._clock = clock
-        self._speed = speed
-        self._start_ts = start_ts
-        self._end_ts = end_ts
-        self._timestamp: int = 0
-        self._start_time: int | None = None
-        self._start_real: int | None = None
-        self._exhausted = False
-
-    def __aiter__(self) -> "PlaybackIn[T]":
-        return self
-
-    async def __anext__(self) -> T:
-        if self._exhausted:
-            raise StopAsyncIteration
-
-        while True:
-            try:
-                timestamp, item = await anext(self._reader)
-            except StopAsyncIteration:
-                self._exhausted = True
-                raise
-
+        """Replay recorded messages with proper timing."""
+        async for timestamp, item in reader:
             # Check end boundary
-            if self._end_ts is not None and timestamp > self._end_ts:
-                self._exhausted = True
-                raise StopAsyncIteration
-
+            if end_ts is not None and timestamp > end_ts:
+                break
+            
             # Skip records before start boundary
-            if self._start_ts is not None and timestamp < self._start_ts:
+            if start_ts is not None and timestamp < start_ts:
                 continue
-
-            break
-
-        # Handle timing based on mode
-        if self._speed == float('inf'):
-            # Fast-forward: schedule event in clock and wait
-            assert self._clock is not None
-            await self._clock.schedule(timestamp)
-        elif self._speed > 0:
-            # Speed-controlled: delay based on wall clock
-            if self._start_time is None:
-                self._start_time = timestamp
-                self._start_real = time_ns()
-            else:
-                elapsed_log = timestamp - self._start_time
-                assert self._start_real is not None
-                target_real = self._start_real + int(elapsed_log / self._speed)
-                current = time_ns()
-                if current < target_real:
-                    await asyncio.sleep((target_real - current) / 1e9)
-
-        self._timestamp = timestamp
-        return item
-
-    @property
-    def timestamp(self) -> int:
-        """Timestamp of the most recently read message."""
-        return self._timestamp
+            
+            # Wait until the message's timestamp
+            await timer.sleep_until(timestamp)
+            
+            # Publish the message
+            await out.publish(item)
+    
+    # Create NodeSpec with the output channel
+    return NodeSpec(
+        node_fn=playback_producer,
+        inputs={},
+        outputs={"out": (channel_name, codec)},
+        all_channels_param=None,
+        timer_param="timer",
+        daemon=False,
+        name=f"playback_{channel_name}",
+    )
 
 
 async def create_playback_graph(
@@ -142,7 +106,15 @@ async def create_playback_graph(
 
     This function analyzes the graph to find which channels are needed,
     checks which channels are missing (not produced by any node), and creates
-    PlaybackIn instances to provide those channels from recorded logs.
+    playback producer nodes to provide those channels from recorded logs.
+    
+    Playback producer nodes are regular async nodes that:
+    1. Read (timestamp, message) from the log file
+    2. Call timer.sleep_until(timestamp) to wait for the right time
+    3. Publish the message to a standard Out[T] channel
+    
+    Consumers receive data through standard In[T] channels - they don't know
+    or care that the data comes from playback.
 
     Args:
         graph: The graph to configure for playback.
@@ -176,30 +148,22 @@ async def create_playback_graph(
         ...     end_offset=30.0,
         ... )
     """
-    # Create clock for fast-forward mode
-    clock: VirtualClock | None = None
-    if speed == float('inf'):
-        clock = VirtualClock()
-
     # Parse nodes to find what channels are needed and what's provided
     specs = get_node_specs(graph.nodes)
     all_inputs: set[str] = set()
     all_outputs: set[str] = set()
 
-    # Count subscribers per channel
-    channel_subscriber_count: dict[str, int] = {}
     for spec in specs:
         for _, (channel_name, _) in spec.inputs.items():
             all_inputs.add(channel_name)
-            channel_subscriber_count[channel_name] = channel_subscriber_count.get(channel_name, 0) + 1
         for _, (channel_name, _) in spec.outputs.items():
             all_outputs.add(channel_name)
 
     # Find channels that need playback
     missing_channels = all_inputs - all_outputs
 
-    playback_channels: dict[str, tuple[Codec, list[PlaybackIn]]] = {}
     first_timestamp: int | None = None
+    playback_nodes: list[NodeSpec] = []
 
     if missing_channels:
         # Read codecs and first timestamps for all missing channels
@@ -212,9 +176,6 @@ async def create_playback_graph(
                 ts = await oblog.first_timestamp(channel)
                 if ts is not None and (first_timestamp is None or ts < first_timestamp):
                     first_timestamp = ts
-
-                playback_channels[channel] = (codec, [])  # PlaybackIns added below
-
             except FileNotFoundError:
                 raise FileNotFoundError(
                     f"No log file for channel '{channel}' in {playback_dir}"
@@ -229,24 +190,15 @@ async def create_playback_graph(
             if end_offset is not None:
                 end_ts = first_timestamp + int(end_offset * 1e9)
 
-        # Create PlaybackIn instances with interval filtering
+        # Create playback producer nodes for each missing channel
         for channel in missing_channels:
-            codec, _ = playback_channels[channel]
-            num_subscribers = channel_subscriber_count.get(channel, 1)
-            playback_ins: list[PlaybackIn] = []
-            for _ in range(num_subscribers):
-                # Each subscriber gets its own reader (sharing the mmap)
-                reader = oblog.read_channel(channel)
-                playback_in = PlaybackIn(
-                    reader, clock=clock, speed=speed,
-                    start_ts=start_ts, end_ts=end_ts,
-                )
-                playback_ins.append(playback_in)
-            playback_channels[channel] = (codec, playback_ins)
+            codec = await oblog.read_codec(channel)
+            reader = oblog.read_channel(channel)
+            node = _make_playback_node(channel, codec, reader, start_ts, end_ts)
+            playback_nodes.append(node)
 
-    # Configure the graph
-    graph._playback_channels = playback_channels
-    graph._clock = clock
+    # Add playback nodes to the graph
+    graph.nodes = playback_nodes + graph.nodes
     
     # Create timer based on speed
     effective_start = first_timestamp
@@ -254,10 +206,10 @@ async def create_playback_graph(
         effective_start = first_timestamp + int(start_offset * 1e9)
     
     if speed == float('inf'):
-        assert clock is not None
-        if effective_start is not None:
-            clock._time = effective_start
-        graph.timer = FastForwardTimer(clock)
+        timer = FastForwardTimer(start_time=effective_start or 0)
+        graph.timer = timer
+        # Add the timer's driver as a daemon node
+        graph.nodes.append(timer.driver_node())
     else:
         graph.timer = ScaledTimer(speed, start_time=effective_start)
 

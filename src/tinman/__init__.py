@@ -7,7 +7,6 @@ from .oblog import enable_pickle_codec as enable_pickle_codec
 from .pubsub import In as In
 from .pubsub import Out as Out
 from .runtime import NodeSpec as NodeSpec
-from .runtime import ShutdownRequested as ShutdownRequested
 from .runtime import daemon as daemon
 from .runtime import get_node_specs as get_node_specs
 from .runtime import get_current_node_name as get_current_node_name
@@ -15,7 +14,6 @@ from .runtime import validate_nodes as validate_nodes
 from .timer import Timer as Timer
 from .timer import ScaledTimer as ScaledTimer
 from .timer import FastForwardTimer as FastForwardTimer
-from .timer import VirtualClock as VirtualClock
 from .timer import create_timer as create_timer
 
 # Launcher (Graph API)

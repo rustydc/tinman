@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from typing import Annotated
 
 import pytest
@@ -377,8 +378,8 @@ class TestTimerLogFactory:
                 logger.info("Message at virtual time 10s")
             
             assert len(captured_records) == 1
-            # created should be 10.0 seconds
-            assert captured_records[0].created == 10.0
+            # created should be 10.0 seconds (with small tolerance for wall-clock advancement)
+            assert abs(captured_records[0].created - 10.0) < 0.01  # Within 10ms
         finally:
             logger.removeHandler(handler)
 
@@ -428,7 +429,7 @@ class TestTimerLogFactory:
                 assert get_current_timer() is timer
                 logger.info("test")
             
-            assert captured_records[0].created == 20.0
+            assert abs(captured_records[0].created - 20.0) < 0.01  # Within 10ms
             
             # After context, timer should be uninstalled
             assert get_current_timer() is None
@@ -466,8 +467,8 @@ class TestTimerLogFactory:
             with timer_log_context(timer):
                 logger.warning("warning message")
             
-            # Should be 42 seconds in nanoseconds
-            assert captured_entries[0].timestamp_ns == 42_000_000_000
+            # Should be 42 seconds in nanoseconds (with small tolerance)
+            assert abs(captured_entries[0].timestamp_ns - 42_000_000_000) < 10_000_000  # Within 10ms
         finally:
             logger.removeHandler(handler)
 
@@ -491,17 +492,20 @@ class TestTimerLogFactory:
                 logger.info("At time 0")  # t=0
                 
                 # Manually advance timer (simulating what playback does)
-                timer._time = 5_000_000_000  # 5 seconds
+                # Reset the base times to advance the clock
+                timer._start_virtual = 5_000_000_000  # 5 seconds
+                timer._start_real = time.time_ns()
                 
                 logger.info("At time 5")  # t=5s
                 
-                timer._time = 10_000_000_000  # 10 seconds
+                timer._start_virtual = 10_000_000_000  # 10 seconds
+                timer._start_real = time.time_ns()
                 
                 logger.info("At time 10")  # t=10s
             
             assert len(captured_records) == 3
-            assert captured_records[0].created == 0.0
-            assert captured_records[1].created == 5.0
-            assert captured_records[2].created == 10.0
+            assert abs(captured_records[0].created - 0.0) < 0.01  # Within 10ms
+            assert abs(captured_records[1].created - 5.0) < 0.01  # Within 10ms
+            assert abs(captured_records[2].created - 10.0) < 0.01  # Within 10ms
         finally:
             logger.removeHandler(handler)

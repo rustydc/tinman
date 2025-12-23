@@ -713,7 +713,7 @@ def format_log_entry(
     
     level_char, level_style = LEVEL_CHARS.get(entry.level, ("?", "white"))
     timestamp = datetime.fromtimestamp(entry.timestamp_ns / 1_000_000_000)
-    time_str = timestamp.strftime("%H:%M:%S.%f")[:-3]  # Trim to milliseconds
+    time_str = timestamp.strftime("%H:%M:%S.%f")[:]  # Trim to milliseconds
     
     text = Text()
     #text.append("[", style="blue")

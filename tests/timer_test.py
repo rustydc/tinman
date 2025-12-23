@@ -87,9 +87,10 @@ class TestFastForwardTimer:
     """Tests for FastForwardTimer."""
 
     def test_time_ns_from_start_time(self) -> None:
-        """time_ns returns initial time from start_time."""
+        """time_ns returns initial time from start_time (approximately)."""
         timer = FastForwardTimer(start_time=12345)
-        assert timer.time_ns() == 12345
+        # Time advances at wall-clock rate, so allow small delta
+        assert abs(timer.time_ns() - 12345) < 10_000_000  # Within 10ms
 
     @pytest.mark.asyncio
     async def test_sleep_schedules_and_completes(self) -> None:
@@ -102,8 +103,11 @@ class TestFastForwardTimer:
             # In the event-driven model, sleep() schedules and waits
             await timer.sleep(1.0)  # 1 second = 1_000_000_000 ns
             
-            # After sleep completes, clock should have advanced
-            assert timer.time_ns() == 1_000_000_000
+            # After sleep completes, clock should have advanced to at least the target
+            # (and possibly a bit more due to wall-clock advancement)
+            time_after = timer.time_ns()
+            assert time_after >= 1_000_000_000
+            assert time_after < 1_010_000_000  # Within 10ms
         finally:
             driver_task.cancel()
             try:
@@ -133,7 +137,9 @@ class TestFastForwardTimer:
         
         try:
             await timer.sleep_until(500)
-            assert timer.time_ns() == 500
+            time_after = timer.time_ns()
+            assert time_after >= 500
+            assert time_after < 500 + 10_000_000  # Within 10ms tolerance
         finally:
             driver_task.cancel()
             try:
@@ -169,8 +175,10 @@ class TestPeriodic:
                     if len(timestamps) >= 3:
                         break
             await collector()
-            assert timestamps == [1_000_000_000, 2_000_000_000, 3_000_000_000]
-            assert timer.time_ns() == 3_000_000_000
+            # Check that timestamps are approximately correct (allow for wall-clock advancement)
+            assert all(abs(timestamps[i] - (i+1) * 1_000_000_000) < 10_000_000 for i in range(3))
+            assert timer.time_ns() >= 3_000_000_000
+            assert timer.time_ns() < 3_010_000_000
         finally:
             driver_task.cancel()
             try:
@@ -206,7 +214,8 @@ class TestCreateTimer:
         """speed=inf with start_time creates FastForwardTimer with that time."""
         timer = create_timer(speed=float("inf"), start_time=12345)
         assert isinstance(timer, FastForwardTimer)
-        assert timer.time_ns() == 12345
+        # Time advances at wall-clock rate
+        assert abs(timer.time_ns() - 12345) < 10_000_000
 
     def test_start_time_passed_to_scaled_timer(self) -> None:
         """start_time is passed to ScaledTimer."""
@@ -231,23 +240,20 @@ class TestTimerIntegration:
         driver_spec = timer.driver_node()
         driver_task = asyncio.create_task(driver_spec.node_fn())
         try:
-            events: list[str] = []
+            events: list[int] = []
             async def periodic_task() -> None:
                 count = 0
                 async for t in timer.periodic(0.1):
-                    events.append(f"tick@{t // 1_000_000}")
+                    events.append(t)
                     count += 1
                     if count >= 5:
                         break
             await periodic_task()
-            expected = [
-                "tick@100",
-                "tick@200",
-                "tick@300",
-                "tick@400",
-                "tick@500",
-            ]
-            assert events == expected
+            # Check that timestamps are in order and approximately correct
+            assert len(events) == 5
+            for i, timestamp in enumerate(events):
+                expected_ns = (i + 1) * 100_000_000  # 100ms
+                assert abs(timestamp - expected_ns) < 10_000_000  # Within 10ms
         finally:
             driver_task.cancel()
             try:
@@ -262,24 +268,38 @@ class TestTimerIntegration:
         driver_spec = timer.driver_node()
         driver_task = asyncio.create_task(driver_spec.node_fn())
         try:
-            events: list[str] = []
+            events: list[tuple[str, int]] = []
             async def fast_ticker() -> None:
                 count = 0
                 async for _t in timer.periodic(0.1):
-                    events.append(f"fast@{timer.time_ns() // 1_000_000}")
+                    events.append(("fast", timer.time_ns()))
                     count += 1
                     if count >= 4:
                         break
             async def slow_ticker() -> None:
                 count = 0
                 async for _t in timer.periodic(0.25):
-                    events.append(f"slow@{timer.time_ns() // 1_000_000}")
+                    events.append(("slow", timer.time_ns()))
                     count += 1
                     if count >= 2:
                         break
             await asyncio.gather(fast_ticker(), slow_ticker())
             assert len(events) == 6
-            assert timer.time_ns() == 500_000_000
+            # Check final time is approximately 500ms
+            assert abs(timer.time_ns() - 500_000_000) < 10_000_000
+            # Check that events are ordered by type
+            fast_events = [t for label, t in events if label == "fast"]
+            slow_events = [t for label, t in events if label == "slow"]
+            assert len(fast_events) == 4
+            assert len(slow_events) == 2
+            # Check approximate timestamps for fast events (100ms intervals)
+            for i, timestamp in enumerate(fast_events):
+                expected_ns = (i + 1) * 100_000_000
+                assert abs(timestamp - expected_ns) < 10_000_000
+            # Check approximate timestamps for slow events (250ms intervals)
+            for i, timestamp in enumerate(slow_events):
+                expected_ns = (i + 1) * 250_000_000
+                assert abs(timestamp - expected_ns) < 10_000_000
         finally:
             driver_task.cancel()
             try:

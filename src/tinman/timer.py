@@ -27,12 +27,9 @@ from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from time import time_ns
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
-import logging
 
 if TYPE_CHECKING:
     from .runtime import NodeSpec
-
-_log = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -197,9 +194,12 @@ class ScaledTimer(TimerBase):
 class FastForwardTimer(TimerBase):
     """Timer for fast-forward playback with idle-detection time advancement.
 
-    This timer maintains a priority queue of scheduled events. A driver node
-    monitors the asyncio event loop and advances virtual time whenever all
-    tasks are suspended (waiting on sleep_until).
+    This timer combines two modes of time advancement:
+    1. **During execution**: Time advances at wall-clock rate (like ScaledTimer)
+    2. **When idle**: Time jumps instantly to the next scheduled event
+    
+    A driver node monitors the asyncio event loop and advances virtual time
+    whenever all tasks are suspended (waiting on sleep_until).
 
     The idle detection uses asyncio's internal _ready deque to detect when
     no tasks are immediately runnable. This is a private API but has been
@@ -220,13 +220,19 @@ class FastForwardTimer(TimerBase):
     """
 
     def __init__(self, start_time: int = 0):
-        self._time: int = start_time
+        self._start_virtual = start_time
+        self._start_real = time_ns()
         self._events: list[_ScheduledEvent] = []
         self._seq: int = 0
 
     def time_ns(self) -> int:
-        """Get current virtual time."""
-        return self._time
+        """Get current virtual time.
+        
+        Returns the initial virtual time plus wall-clock elapsed time.
+        This allows time to flow naturally during task execution.
+        """
+        elapsed_real = time_ns() - self._start_real
+        return self._start_virtual + elapsed_real
 
     def driver_node(self) -> "NodeSpec":
         """Return a daemon node that drives time advancement.
@@ -255,7 +261,12 @@ class FastForwardTimer(TimerBase):
                     # Advance to next event(s) at the same timestamp
                     if self._events:
                         next_time = self._events[0].timestamp
-                        self._time = next_time
+                        
+                        # Jump virtual time forward by adjusting the base
+                        # This makes time_ns() return next_time immediately
+                        current_real = time_ns()
+                        self._start_virtual = next_time
+                        self._start_real = current_real
                         
                         # Wake all events at this timestamp
                         while self._events and self._events[0].timestamp == next_time:
@@ -304,26 +315,17 @@ class FastForwardTimer(TimerBase):
         loop.call_soon(check_idle)
         await future
 
-    async def _flush(self) -> None:
-        """Process all pending events immediately."""
-        while self._events:
-            event = heappop(self._events)
-            self._time = max(self._time, event.timestamp)
-            if not event.future.done():
-                event.future.set_result(None)
-            await asyncio.sleep(0)  # Let woken task run
-
     async def sleep(self, seconds: float) -> None:
         """Sleep for the specified virtual duration."""
         if seconds <= 0:
             return
         delay_ns = int(seconds * 1_000_000_000)
-        target = self._time + delay_ns
+        target = self.time_ns() + delay_ns
         await self.sleep_until(target)
 
     async def sleep_until(self, target_ns: int) -> None:
         """Sleep until virtual time reaches target."""
-        if target_ns <= self._time:
+        if target_ns <= self.time_ns():
             return
         
         # Add event to queue

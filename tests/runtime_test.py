@@ -281,8 +281,8 @@ class TestTimerInjection:
         await run_nodes([timer.driver_node(), timed_producer, consumer], timer=timer)
         
         assert sleep_completed
-        # After sleep(1.0), clock should have advanced to 1 second
-        assert time_after_sleep == 1_000_000_000
+        # After sleep(1.0), clock should have advanced to 1 second (with tolerance)
+        assert abs(time_after_sleep - 1_000_000_000) < 10_000_000  # Within 10ms
 
 
 class TestNodeNames:

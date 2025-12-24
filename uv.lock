@@ -938,6 +938,10 @@ geopandas = [
     { name = "pandas" },
     { name = "pyarrow" },
 ]
+lidar = [
+    { name = "matplotlib" },
+    { name = "numpy" },
+]
 numpy = [
     { name = "numpy" },
 ]
@@ -968,7 +972,9 @@ dev = [
 requires-dist = [
     { name = "cyclopts", specifier = ">=3.0" },
     { name = "geopandas", marker = "extra == 'geopandas'", specifier = ">=0.14" },
+    { name = "matplotlib", marker = "extra == 'lidar'", specifier = ">=3.7" },
     { name = "numpy", marker = "extra == 'geopandas'", specifier = ">=1.24" },
+    { name = "numpy", marker = "extra == 'lidar'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'numpy'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'opencv'", specifier = ">=1.24" },
     { name = "numpy", marker = "extra == 'pandas'", specifier = ">=1.24" },
@@ -978,7 +984,7 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'geopandas'", specifier = ">=14.0" },
     { name = "pyglet", marker = "extra == 'opencv'", specifier = ">=2.1.11" },
 ]
-provides-extras = ["numpy", "pandas", "geopandas", "opencv"]
+provides-extras = ["numpy", "pandas", "geopandas", "opencv", "lidar"]
 
 [package.metadata.requires-dev]
 bench = [

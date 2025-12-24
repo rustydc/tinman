@@ -17,6 +17,10 @@ opencv = [
     "opencv-python>=4.8",
     "pyglet>=2.1.11",
 ]
+lidar = [
+    "numpy>=1.24",
+    "matplotlib>=3.7",
+]
 
 [dependency-groups]
 dev = [

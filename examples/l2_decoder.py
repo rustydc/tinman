@@ -24,7 +24,6 @@ from typing import Annotated
 import numpy as np
 
 from tinman import In, Out
-from tinman.oblog import Codec
 
 # Import from other examples
 from examples.udp_sensor import UdpPacket
@@ -116,29 +115,20 @@ class ImuData:
     linear_acceleration: np.ndarray  # [x, y, z] m/s²
 
 
-class ImuDataCodec(Codec[ImuData]):
-    """Codec for serializing/deserializing IMU data."""
+def ImuDataCodec():
+    """Create a codec for ImuData dataclass.
     
-    def encode(self, item: ImuData) -> bytes:
-        # Pack: timestamp (Q), seq (I), quaternion (4f), angular_vel (3f), linear_accel (3f)
-        return struct.pack(
-            "<QI10f",
-            item.timestamp_ns,
-            item.seq,
-            *item.quaternion,
-            *item.angular_velocity,
-            *item.linear_acceleration,
-        )
+    Uses DataclassCodec with NumpyArrayCodec for efficient array handling.
+    """
+    from tinman.codecs import DataclassCodec, NumpyArrayCodec, IntCodec
     
-    def decode(self, data: bytes) -> ImuData:
-        values = struct.unpack("<QI10f", data)
-        return ImuData(
-            timestamp_ns=values[0],
-            seq=values[1],
-            quaternion=np.array(values[2:6], dtype=np.float32),
-            angular_velocity=np.array(values[6:9], dtype=np.float32),
-            linear_acceleration=np.array(values[9:12], dtype=np.float32),
-        )
+    return DataclassCodec(ImuData, {
+        'timestamp_ns': IntCodec(),
+        'seq': IntCodec(),
+        'quaternion': NumpyArrayCodec(),
+        'angular_velocity': NumpyArrayCodec(),
+        'linear_acceleration': NumpyArrayCodec(),
+    })
 
 
 # =============================================================================

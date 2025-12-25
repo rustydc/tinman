@@ -36,14 +36,12 @@ from __future__ import annotations
 
 import asyncio
 import socket
-import struct
 from dataclasses import dataclass
 from typing import Annotated
 
 import numpy as np
 
 from tinman import In, Out
-from tinman.oblog import Codec
 from tinman.timer import Timer
 
 
@@ -77,70 +75,21 @@ class PointCloud:
 # =============================================================================
 
 
-class PointCloudCodec(Codec[PointCloud]):
-    """Efficient codec for point cloud data.
+def PointCloudCodec():
+    """Create a codec for PointCloud dataclass.
     
-    Uses numpy's native binary format for arrays to avoid overhead.
+    Uses DataclassCodec with NumpyArrayCodec for efficient zero-copy array handling.
     """
+    from tinman.codecs import DataclassCodec, NumpyArrayCodec, IntCodec
     
-    def encode(self, item: PointCloud) -> bytes:
-        """Encode point cloud to bytes."""
-        # Header: timestamp, seq, num_points
-        num_points = len(item.points)
-        header = struct.pack('<QII', item.timestamp_ns, item.seq, num_points)
-        
-        # Serialize arrays directly as bytes
-        points_bytes = item.points.astype(np.float32).tobytes()
-        intensities_bytes = item.intensities.astype(np.uint8).tobytes()
-        ranges_bytes = item.ranges.astype(np.float32).tobytes()
-        angles_bytes = item.angles.astype(np.float32).tobytes()
-        
-        return header + points_bytes + intensities_bytes + ranges_bytes + angles_bytes
-    
-    def decode(self, data: bytes) -> PointCloud:
-        """Decode bytes to point cloud."""
-        # Parse header
-        header_size = struct.calcsize('<QII')
-        timestamp_ns, seq, num_points = struct.unpack('<QII', data[:header_size])
-        
-        offset = header_size
-        
-        # Parse arrays
-        points_size = num_points * 3 * 4  # 3 floats per point
-        points = np.frombuffer(
-            data[offset:offset + points_size], 
-            dtype=np.float32
-        ).reshape(-1, 3)
-        offset += points_size
-        
-        intensities_size = num_points
-        intensities = np.frombuffer(
-            data[offset:offset + intensities_size],
-            dtype=np.uint8
-        )
-        offset += intensities_size
-        
-        ranges_size = num_points * 4
-        ranges = np.frombuffer(
-            data[offset:offset + ranges_size],
-            dtype=np.float32
-        )
-        offset += ranges_size
-        
-        angles_size = num_points * 4
-        angles = np.frombuffer(
-            data[offset:offset + angles_size],
-            dtype=np.float32
-        )
-        
-        return PointCloud(
-            timestamp_ns=timestamp_ns,
-            seq=seq,
-            points=points,
-            intensities=intensities,
-            ranges=ranges,
-            angles=angles,
-        )
+    return DataclassCodec(PointCloud, {
+        'timestamp_ns': IntCodec(),
+        'seq': IntCodec(),
+        'points': NumpyArrayCodec(),
+        'intensities': NumpyArrayCodec(),
+        'ranges': NumpyArrayCodec(),
+        'angles': NumpyArrayCodec(),
+    })
 
 
 # =============================================================================

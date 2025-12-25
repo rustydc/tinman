@@ -333,6 +333,7 @@ def run_viewer_standalone(
     port: int = 6201,
     duration: float | None = None,
     config: ViewerConfig | None = None,
+    log_dir: Path | None = None,
 ):
     """Run the point cloud viewer as a standalone application.
     
@@ -340,6 +341,7 @@ def run_viewer_standalone(
         port: UDP port for L2 LiDAR data
         duration: How long to run (None = until closed)
         config: Viewer configuration
+        log_dir: Directory to save logs (None = no logging)
     """
     from PyQt6.QtCore import QTimer
     import qasync
@@ -375,6 +377,12 @@ def run_viewer_standalone(
             l2_decoder,
             viewer.view,
         )
+        
+        # Enable logging if requested
+        if log_dir is not None:
+            from tinman.recording import with_recording
+            graph = with_recording(log_dir)(graph)
+            print(f"📝 Logging to: {log_dir}")
         
         try:
             await graph.run()
@@ -506,6 +514,9 @@ Examples:
   # Live capture from L2 LiDAR
   python examples/qt_pointcloud_viewer.py live --port 6201
   
+  # Live capture with logging
+  python examples/qt_pointcloud_viewer.py live --log ./my_capture
+  
   # Playback recorded data at realtime speed
   python examples/qt_pointcloud_viewer.py playback logs/ --speed 1.0
   
@@ -532,6 +543,7 @@ Examples:
     live_parser = subparsers.add_parser("live", help="Live capture from L2 LiDAR")
     live_parser.add_argument("--port", type=int, default=6201, help="UDP port (default: 6201)")
     live_parser.add_argument("--duration", type=float, default=None, help="Duration in seconds")
+    live_parser.add_argument("--log", type=Path, default=None, help="Directory to save logs")
     
     # Playback subcommand
     playback_parser = subparsers.add_parser("playback", help="Playback recorded data")
@@ -572,6 +584,7 @@ Examples:
             port=args.port,
             duration=args.duration,
             config=config,
+            log_dir=args.log,
         )
     else:
         # Default to live mode if no subcommand given

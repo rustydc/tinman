@@ -21,6 +21,12 @@ lidar = [
     "numpy>=1.24",
     "matplotlib>=3.7",
 ]
+viewer = [
+    "numpy>=1.24",
+    "PyQt6>=6.5",
+    "qasync>=0.27",
+    "fastplotlib>=0.2",
+]
 
 [dependency-groups]
 dev = [

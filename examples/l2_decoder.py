@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import binascii
-import math
 import struct
 from dataclasses import dataclass
 from typing import Annotated
@@ -249,73 +248,62 @@ async def l2_decoder(
 
 
 def _transform_pointcloud(pkt: L2PointCloudPacket) -> PointCloud | None:
-    """Transform parsed packet data into a PointCloud."""
+    """Transform parsed packet data into a PointCloud (vectorized)."""
     point_num = len(pkt.ranges_mm)
     if point_num == 0:
         return None
     
     # Precompute rotation constants
-    sin_beta = math.sin(pkt.beta_angle)
-    cos_beta = math.cos(pkt.beta_angle)
-    sin_xi = math.sin(pkt.xi_angle)
-    cos_xi = math.cos(pkt.xi_angle)
+    sin_beta = np.sin(pkt.beta_angle)
+    cos_beta = np.cos(pkt.beta_angle)
+    sin_xi = np.sin(pkt.xi_angle)
+    cos_xi = np.cos(pkt.xi_angle)
     cos_beta_sin_xi = cos_beta * sin_xi
     sin_beta_cos_xi = sin_beta * cos_xi
     sin_beta_sin_xi = sin_beta * sin_xi
     cos_beta_cos_xi = cos_beta * cos_xi
     
-    # Starting angles
-    alpha_cur = pkt.angle_min + pkt.alpha_angle_bias
-    theta_cur = pkt.h_angle_start + pkt.theta_angle_bias
-    alpha_step = pkt.angle_increment
-    theta_step = pkt.h_angle_step
+    # Vectorized angle arrays
+    idx = np.arange(point_num, dtype=np.float32)
+    alpha = pkt.angle_min + pkt.alpha_angle_bias + idx * pkt.angle_increment
+    theta = pkt.h_angle_start + pkt.theta_angle_bias + idx * pkt.h_angle_step
     
-    # Compute 3D coordinates
-    x_coords = np.zeros(point_num, dtype=np.float32)
-    y_coords = np.zeros(point_num, dtype=np.float32)
-    z_coords = np.zeros(point_num, dtype=np.float32)
+    # Vectorized range with masking for invalid points
+    raw_r = pkt.ranges_mm.astype(np.float32)
+    valid = raw_r >= 1
+    r = pkt.range_scale * (raw_r + pkt.range_bias)
     
-    for j in range(point_num):
-        raw_r = pkt.ranges_mm[j]
-        if raw_r < 1:
-            alpha_cur += alpha_step
-            theta_cur += theta_step
-            continue
-        
-        r = pkt.range_scale * (raw_r + pkt.range_bias)
-        
-        sin_a = math.sin(alpha_cur)
-        cos_a = math.cos(alpha_cur)
-        sin_t = math.sin(theta_cur)
-        cos_t = math.cos(theta_cur)
-        
-        A = (-cos_beta_sin_xi + sin_beta_cos_xi * sin_a) * r + pkt.b_axis_dist
-        B = cos_a * cos_xi * r
-        C = (sin_beta_sin_xi + cos_beta_cos_xi * sin_a) * r
-        
-        x_coords[j] = cos_t * A - sin_t * B
-        y_coords[j] = sin_t * A + cos_t * B
-        z_coords[j] = C + pkt.a_axis_dist
-        
-        alpha_cur += alpha_step
-        theta_cur += theta_step
+    # Vectorized trig
+    sin_a = np.sin(alpha)
+    cos_a = np.cos(alpha)
+    sin_t = np.sin(theta)
+    cos_t = np.cos(theta)
+    
+    # Vectorized coordinate computation
+    A = (-cos_beta_sin_xi + sin_beta_cos_xi * sin_a) * r + pkt.b_axis_dist
+    B = cos_a * cos_xi * r
+    C = (sin_beta_sin_xi + cos_beta_cos_xi * sin_a) * r
+    
+    x_coords = cos_t * A - sin_t * B
+    y_coords = sin_t * A + cos_t * B
+    z_coords = C + pkt.a_axis_dist
+    
+    # Zero out invalid points
+    x_coords = np.where(valid, x_coords, 0).astype(np.float32)
+    y_coords = np.where(valid, y_coords, 0).astype(np.float32)
+    z_coords = np.where(valid, z_coords, 0).astype(np.float32)
     
     points = np.stack([x_coords, y_coords, z_coords], axis=1)
-    angles = np.linspace(
-        pkt.h_angle_start + pkt.theta_angle_bias,
-        pkt.h_angle_start + pkt.theta_angle_bias + (point_num - 1) * theta_step,
-        point_num, dtype=np.float32
-    )
     
     # Note: range_scale converts raw values to meters, so points are already in meters
     # ranges_mm is actually in raw units, convert to meters for the output
     return PointCloud(
         timestamp_ns=pkt.timestamp_ns,
         seq=pkt.seq,
-        points=points,  # Already in meters after range_scale multiplication
+        points=points,
         intensities=pkt.intensities,
-        ranges=pkt.ranges_mm.astype(np.float32) * pkt.range_scale,  # Convert to meters
-        angles=angles,
+        ranges=raw_r * pkt.range_scale,  # Convert to meters
+        angles=theta,
     )
 
 

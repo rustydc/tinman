@@ -58,9 +58,12 @@ class BlobLogWriter:
         """Get a write function for a channel.
 
         Returns the same writer if called multiple times for the same channel.
+        The returned function captures the current wall-clock time when called.
         
         On the first call to get_writer (if clear=True), all existing .blog 
         files in the directory are removed to ensure a fresh recording session.
+        
+        See also: get_writer_with_time() for explicit timestamp control.
         """
         # Clear existing logs on first writer to avoid appending to stale data
         if self._clear and not self._cleared:
@@ -78,6 +81,38 @@ class BlobLogWriter:
 
         def write(data: Buffer) -> None:
             queue.put_nowait((time_ns(), data))
+
+        return write
+
+    def get_writer_with_time(self, channel: str) -> Callable[[int, Buffer], None]:
+        """Get a write function that accepts an explicit timestamp.
+
+        Like get_writer(), but the returned function takes (timestamp_ns, data)
+        instead of just (data). Use this when you need to preserve timestamps
+        from another source (e.g., message publish times).
+        
+        Args:
+            channel: Channel name.
+            
+        Returns:
+            A callable that takes (timestamp_ns: int, data: Buffer).
+        """
+        # Ensure channel queue exists (reuse get_writer's setup logic)
+        if self._clear and not self._cleared:
+            for blog_file in self.log_dir.glob("*.blog"):
+                blog_file.unlink()
+            self._cleared = True
+        
+        if channel not in self._queues:
+            queue: asyncio.Queue[tuple[int, Buffer] | None] = asyncio.Queue()
+            self._queues[channel] = queue
+            path = self.log_dir / f"{channel}.blog"
+            self._tasks[channel] = asyncio.create_task(self._writer_task(path, queue))
+
+        queue = self._queues[channel]
+
+        def write(timestamp_ns: int, data: Buffer) -> None:
+            queue.put_nowait((timestamp_ns, data))
 
         return write
 

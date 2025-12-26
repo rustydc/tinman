@@ -76,9 +76,9 @@ def create_recording_node(
                     # If no codec provided, we can't write.
                     return
 
-                write = oblog.get_writer(channel_name, codec)
-                async for item in input_channel:
-                    write(item)
+                write = oblog.get_writer_with_time(channel_name, codec)
+                async for timestamp_ns, item in input_channel.with_time():
+                    write(timestamp_ns, item)
 
             async with asyncio.TaskGroup() as tg:
                 for channel_name, input_channel in channels.items():

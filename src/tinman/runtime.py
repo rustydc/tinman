@@ -480,6 +480,8 @@ async def run_nodes(
         for _param_name, (channel_name, codec) in spec.outputs.items():
             if channel_name not in runtime_channels:
                 runtime_channels[channel_name] = _ChannelRuntime(channel_name, codec)
+                # Wire up timer to Out channels for virtual time timestamps
+                runtime_channels[channel_name].out.set_timer(timer)
 
     # Pre-build kwargs for all nodes to avoid race conditions
     # All subscriptions must be created BEFORE any node starts running

@@ -6,6 +6,7 @@ from .oblog import ObLogReader as ObLogReader
 from .oblog import enable_pickle_codec as enable_pickle_codec
 from .pubsub import In as In
 from .pubsub import Out as Out
+from .pubsub import Stamped as Stamped
 from .runtime import NodeSpec as NodeSpec
 from .runtime import daemon as daemon
 from .runtime import get_node_specs as get_node_specs

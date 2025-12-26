@@ -39,7 +39,11 @@ class ObLogWriter:
         await self.close()
 
     def get_writer(self, channel: str, codec: Codec) -> Callable[[object], None]:
-        """Get a write function for a channel with automatic encoding."""
+        """Get a write function for a channel with automatic encoding.
+        
+        The returned function captures wall-clock time when called.
+        See get_writer_with_time() for explicit timestamp control.
+        """
         if channel in self._codecs:
             raise ValueError(f"Channel '{channel}' already has a writer")
 
@@ -53,6 +57,36 @@ class ObLogWriter:
         def write(item: object) -> None:
             data = codec.encode(item)
             raw_writer(data)
+
+        return write
+
+    def get_writer_with_time(self, channel: str, codec: Codec) -> Callable[[int, object], None]:
+        """Get a write function that accepts an explicit timestamp.
+        
+        Like get_writer(), but the returned function takes (timestamp_ns, item)
+        instead of just (item). Use this to preserve timestamps from message
+        publish times.
+        
+        Args:
+            channel: Channel name.
+            codec: Codec for encoding objects.
+            
+        Returns:
+            A callable that takes (timestamp_ns: int, item: object).
+        """
+        if channel in self._codecs:
+            raise ValueError(f"Channel '{channel}' already has a writer")
+
+        self._codecs[channel] = codec
+        raw_writer = self._writer.get_writer_with_time(channel)
+
+        # Write codec metadata as first record (use timestamp 0 for metadata)
+        codec_bytes = pickle.dumps(codec)
+        raw_writer(0, codec_bytes)
+
+        def write(timestamp_ns: int, item: object) -> None:
+            data = codec.encode(item)
+            raw_writer(timestamp_ns, data)
 
         return write
 

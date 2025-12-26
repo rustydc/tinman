@@ -80,8 +80,8 @@ def _make_playback_node(
             # Wait until the message's timestamp
             await timer.sleep_until(timestamp)
             
-            # Publish the message
-            await out.publish(item)
+            # Publish the message with its original recorded timestamp
+            await out.publish(item, timestamp_ns=timestamp)
     
     # Create NodeSpec with the output channel
     return NodeSpec(

@@ -225,6 +225,7 @@ def run(
     log_level: str = "INFO",
     log_channel: str = "logs",
     stats: bool = False,
+    timeline: Path | None = None,
     graph: Path | None = None,
 ) -> None:
     """Run a node graph.
@@ -250,6 +251,8 @@ def run(
         Channel name for captured logs. Default: "logs".
     stats
         Print channel statistics (message counts and Hz) on exit.
+    timeline
+        Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
 
@@ -260,6 +263,7 @@ def run(
     $ tinman run myapp:nodes --no-log  # disable logging
     $ tinman run myapp:nodes --capture-logs --log-level DEBUG
     $ tinman run myapp:nodes --stats
+    $ tinman run myapp:nodes --timeline timeline.svg
     $ tinman run myapp:nodes --graph graph.dot
     """
     if pickle:
@@ -292,9 +296,9 @@ def run(
         if capture_logs:
             g.nodes.append(create_log_printer(log_channel))
         
-        # Add stats if requested
-        if stats:
-            g.nodes.append(create_stats_node(daemon=True))
+        # Add stats if requested (timeline implies stats)
+        if stats or timeline is not None:
+            g.nodes.append(create_stats_node(daemon=True, timeline_svg=timeline))
         
         # Add recording
         if effective_log_dir is not None:
@@ -357,6 +361,7 @@ def playback(
     log_channel: str = "logs",
     use_virtual_time: bool = True,
     stats: bool = False,
+    timeline: Path | None = None,
     graph: Path | None = None,
 ) -> None:
     """Play back recorded logs through nodes.
@@ -395,6 +400,8 @@ def playback(
         than wall clock time. Default: True.
     stats
         Print channel statistics (message counts and Hz) on exit.
+    timeline
+        Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
 
@@ -407,6 +414,7 @@ def playback(
     $ tinman playback myapp:consumer -s 1m -e 2m  # play minute 1 to 2
     $ tinman playback myapp:transform --from logs/ --log-dir processed/
     $ tinman playback myapp:consumer --stats
+    $ tinman playback myapp:consumer --timeline timeline.svg
     $ tinman playback myapp:consumer --graph graph.dot
     """
     # Determine playback directory
@@ -460,9 +468,9 @@ def playback(
         if has_logs_channel:
             g.nodes.append(create_log_printer(log_channel))
         
-        # Add stats if requested
-        if stats:
-            g.nodes.append(create_stats_node(daemon=True))
+        # Add stats if requested (timeline implies stats)
+        if stats or timeline is not None:
+            g.nodes.append(create_stats_node(daemon=True, timeline_svg=timeline))
         
         # Add recording if log_dir specified
         if log_dir is not None:

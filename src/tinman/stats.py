@@ -45,6 +45,7 @@ class ChannelStats:
     count: int = 0
     first_time_ns: int | None = None
     last_time_ns: int | None = None
+    timestamps_ns: list[int] = field(default_factory=list)
     
     def record_message(self, time_ns: int) -> None:
         """Record a message arrival."""
@@ -52,6 +53,7 @@ class ChannelStats:
             self.first_time_ns = time_ns
         self.last_time_ns = time_ns
         self.count += 1
+        self.timestamps_ns.append(time_ns)
     
     @property
     def duration_seconds(self) -> float:
@@ -174,6 +176,86 @@ class StatsCollector:
         console.print("")
         console.print(panel)
 
+    def generate_timeline_svg(self, width: int = 800, row_height: int = 30, margin: int = 120) -> str:
+        """Generate an SVG timeline visualization.
+        
+        Creates a stacked horizontal axis chart with one row per channel,
+        showing a dot for each message timestamp.
+        
+        Args:
+            width: Total SVG width in pixels.
+            row_height: Height of each channel row.
+            margin: Left margin for channel labels.
+            
+        Returns:
+            SVG string.
+        """
+        if not self.channels:
+            return '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text x="10" y="30">No data</text></svg>'
+        
+        sorted_channels = sorted(self.channels.values(), key=lambda c: c.name)
+        num_channels = len(sorted_channels)
+        height = num_channels * row_height + 40  # Extra space for time axis
+        
+        # Find global time range
+        min_time = self.first_recorded_ns
+        max_time = self.last_recorded_ns
+        if min_time is None or max_time is None or min_time == max_time:
+            # Avoid division by zero
+            min_time = 0
+            max_time = 1_000_000_000  # 1 second
+        
+        time_range = max_time - min_time
+        plot_width = width - margin - 20  # Right margin
+        
+        # Colors for channels (cycle through)
+        colors = ["#3498db", "#e74c3c", "#2ecc71", "#9b59b6", "#f39c12", "#1abc9c", "#e91e63", "#00bcd4"]
+        
+        lines = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" style="background: white;">',
+            '  <style>',
+            '    .label { font-family: monospace; font-size: 12px; fill: #333; }',
+            '    .axis { stroke: #ccc; stroke-width: 1; }',
+            '    .tick-label { font-family: sans-serif; font-size: 10px; fill: #666; }',
+            '  </style>',
+        ]
+        
+        # Draw each channel row
+        for i, stats in enumerate(sorted_channels):
+            y = i * row_height + 20
+            color = colors[i % len(colors)]
+            
+            # Channel label
+            lines.append(f'  <text x="{margin - 10}" y="{y + 4}" class="label" text-anchor="end">{stats.name}</text>')
+            
+            # Axis line
+            lines.append(f'  <line x1="{margin}" y1="{y}" x2="{width - 20}" y2="{y}" class="axis"/>')
+            
+            # Dots for each message
+            for ts in stats.timestamps_ns:
+                x = margin + ((ts - min_time) / time_range) * plot_width
+                lines.append(f'  <circle cx="{x:.1f}" cy="{y}" r="3" fill="{color}" opacity="0.7"/>')
+        
+        # Time axis at bottom
+        axis_y = num_channels * row_height + 15
+        lines.append(f'  <line x1="{margin}" y1="{axis_y}" x2="{width - 20}" y2="{axis_y}" class="axis"/>')
+        
+        # Time ticks (5 ticks)
+        duration_s = time_range / 1e9
+        for i in range(6):
+            frac = i / 5
+            x = margin + frac * plot_width
+            t = frac * duration_s
+            lines.append(f'  <line x1="{x:.1f}" y1="{axis_y - 3}" x2="{x:.1f}" y2="{axis_y + 3}" class="axis"/>')
+            lines.append(f'  <text x="{x:.1f}" y="{axis_y + 15}" class="tick-label" text-anchor="middle">{t:.2f}s</text>')
+        
+        lines.append('</svg>')
+        return '\n'.join(lines)
+    
+    def save_timeline_svg(self, path: Path) -> None:
+        """Save timeline visualization to an SVG file."""
+        svg = self.generate_timeline_svg()
+        path.write_text(svg)
 
 
 def create_stats_node(
@@ -181,6 +263,7 @@ def create_stats_node(
     print_interval: float | None = None,
     print_on_complete: bool = True,
     output: TextIO = sys.stderr,
+    timeline_svg: Path | None = None,
 ) -> NodeSpec:
     """Create a node that collects and reports channel statistics.
     
@@ -190,6 +273,7 @@ def create_stats_node(
         print_interval: If set, print stats every N seconds (useful for live monitoring).
         print_on_complete: If True, print final stats when node completes.
         output: File to print stats to (default: stderr).
+        timeline_svg: If set, save a timeline visualization to this path.
     
     Returns:
         A NodeSpec that can be added to a node graph.
@@ -206,6 +290,9 @@ def create_stats_node(
         >>> # Standalone mode (blocks until all channels close)
         >>> stats = create_stats_node(daemon=False)
         >>> await playback([], playback_dir=Path("logs"))
+        
+        >>> # With timeline visualization
+        >>> stats = create_stats_node(timeline_svg=Path("timeline.svg"))
     """
     collector = StatsCollector()
     
@@ -241,6 +328,9 @@ def create_stats_node(
         finally:
             if print_on_complete and collector.channels:
                 collector.print_stats(file=output)
+            if timeline_svg is not None and collector.channels:
+                collector.save_timeline_svg(timeline_svg)
+                print(f"Timeline saved to {timeline_svg}", file=output)
     
     return NodeSpec(
         node_fn=stats_node,
@@ -310,6 +400,7 @@ def with_stats(
     print_interval: float | None = None,
     print_on_complete: bool = True,
     output: TextIO = sys.stderr,
+    timeline_svg: Path | None = None,
 ) -> "Callable":
     """Add statistics collection to a graph.
     
@@ -317,6 +408,7 @@ def with_stats(
         print_interval: If set, print stats every N seconds.
         print_on_complete: If True, print final stats on completion.
         output: File to print stats to (default: stderr).
+        timeline_svg: If set, save a timeline visualization to this path.
         
     Returns:
         A transform function that adds stats collection to a graph.
@@ -328,6 +420,9 @@ def with_stats(
         >>> graph = Graph.of(producer, consumer)
         >>> graph = with_stats()(graph)
         >>> await graph.run()
+        
+        >>> # With timeline
+        >>> graph = with_stats(timeline_svg=Path("timeline.svg"))(graph)
     """
     from typing import TYPE_CHECKING, Callable
     if TYPE_CHECKING:
@@ -339,6 +434,7 @@ def with_stats(
             print_interval=print_interval,
             print_on_complete=print_on_complete,
             output=output,
+            timeline_svg=timeline_svg,
         ))
         return g
     return transform

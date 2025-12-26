@@ -36,12 +36,13 @@ class PointCloud:
     """Point cloud data from LiDAR scan.
     
     Attributes:
-        timestamp_ns: Capture timestamp in nanoseconds
+        timestamp_ns: Capture timestamp in nanoseconds (scan start time)
         seq: Sequence number
         points: Nx3 array of (x, y, z) coordinates in meters
         intensities: N-length array of intensity values (0-255)
         ranges: N-length array of range measurements in meters
         angles: N-length array of angles in radians
+        time_increment: Time between consecutive points in seconds
     """
     timestamp_ns: int
     seq: int
@@ -49,6 +50,7 @@ class PointCloud:
     intensities: np.ndarray  # (N,) uint8
     ranges: np.ndarray  # (N,) float32
     angles: np.ndarray  # (N,) float32
+    time_increment: float = 0.0  # seconds between points
 
 
 # =============================================================================
@@ -62,7 +64,7 @@ def PointCloudCodec():
     Uses DataclassCodec with NumpyArrayCodec for efficient zero-copy array handling.
     This is best for disk storage (zero-copy reads from mmap).
     """
-    from tinman.codecs import DataclassCodec, NumpyArrayCodec, IntCodec
+    from tinman.codecs import DataclassCodec, NumpyArrayCodec, IntCodec, FloatCodec
     
     return DataclassCodec(PointCloud, {
         'timestamp_ns': IntCodec(),
@@ -71,6 +73,7 @@ def PointCloudCodec():
         'intensities': NumpyArrayCodec(),
         'ranges': NumpyArrayCodec(),
         'angles': NumpyArrayCodec(),
+        'time_increment': FloatCodec(),
     })
 
 

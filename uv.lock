@@ -1275,6 +1275,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cyclopts" },
+    { name = "matplotlib" },
 ]
 
 [package.optional-dependencies]
@@ -1333,6 +1334,7 @@ requires-dist = [
     { name = "cyclopts", specifier = ">=3.0" },
     { name = "fastplotlib", marker = "extra == 'viewer'", specifier = ">=0.2" },
     { name = "geopandas", marker = "extra == 'geopandas'", specifier = ">=0.14" },
+    { name = "matplotlib", specifier = ">=3.10.7" },
     { name = "matplotlib", marker = "extra == 'lidar'", specifier = ">=3.7" },
     { name = "msgpack", marker = "extra == 'msgpack'", specifier = ">=1.0" },
     { name = "msgpack", marker = "extra == 'web'", specifier = ">=1.0" },

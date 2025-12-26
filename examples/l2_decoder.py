@@ -304,6 +304,7 @@ def _transform_pointcloud(pkt: L2PointCloudPacket) -> PointCloud | None:
         intensities=pkt.intensities,
         ranges=raw_r * pkt.range_scale,  # Convert to meters
         angles=theta,
+        time_increment=pkt.time_increment,  # seconds between points
     )
 
 
@@ -450,6 +451,261 @@ def _parse_l2_packet(packet: bytes) -> L2PointCloudPacket | None:
         intensities=np.array(intensities[:point_num], dtype=np.uint8),
         crc_ok=(crc32_recv == crc_computed),
     )
+
+
+# =============================================================================
+# Motion Compensation / Deskew
+# =============================================================================
+
+
+def _slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    """Spherical linear interpolation between two quaternions.
+    
+    Args:
+        q0: Start quaternion [x, y, z, w]
+        q1: End quaternion [x, y, z, w]
+        t: Interpolation factor (0 = q0, 1 = q1)
+    
+    Returns:
+        Interpolated quaternion [x, y, z, w]
+    """
+    # Normalize inputs (IMU may return slightly non-unit quaternions)
+    q0 = q0 / np.linalg.norm(q0)
+    q1 = q1 / np.linalg.norm(q1)
+    
+    # Compute dot product
+    dot = np.dot(q0, q1)
+    
+    # If negative dot, negate one quaternion to take shorter path
+    if dot < 0:
+        q1 = -q1
+        dot = -dot
+    
+    # If quaternions are very close, use linear interpolation
+    if dot > 0.9995:
+        result = q0 + t * (q1 - q0)
+        return result / np.linalg.norm(result)
+    
+    # Compute spherical interpolation
+    theta_0 = np.arccos(np.clip(dot, -1.0, 1.0))
+    theta = theta_0 * t
+    
+    q2 = q1 - q0 * dot
+    q2 = q2 / np.linalg.norm(q2)
+    
+    return q0 * np.cos(theta) + q2 * np.sin(theta)
+
+
+def _quaternion_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
+    """Convert quaternion [x, y, z, w] to 3x3 rotation matrix."""
+    x, y, z, w = q
+    
+    # Normalize quaternion
+    norm = np.sqrt(x*x + y*y + z*z + w*w)
+    x, y, z, w = x/norm, y/norm, z/norm, w/norm
+    
+    return np.array([
+        [1 - 2*y*y - 2*z*z,     2*x*y - 2*z*w,     2*x*z + 2*y*w],
+        [    2*x*y + 2*z*w, 1 - 2*x*x - 2*z*z,     2*y*z - 2*x*w],
+        [    2*x*z - 2*y*w,     2*y*z + 2*x*w, 1 - 2*x*x - 2*y*y],
+    ], dtype=np.float32)
+
+
+def _quaternion_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Multiply two quaternions [x, y, z, w]."""
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return np.array([
+        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+        w1*z2 + x1*y2 - y1*x2 + z1*w2,
+        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+    ], dtype=np.float32)
+
+
+def _quaternion_inverse(q: np.ndarray) -> np.ndarray:
+    """Compute inverse of quaternion [x, y, z, w]."""
+    x, y, z, w = q
+    norm_sq = x*x + y*y + z*z + w*w
+    return np.array([-x/norm_sq, -y/norm_sq, -z/norm_sq, w/norm_sq], dtype=np.float32)
+
+
+class PointCloudDeskewer:
+    """Motion compensation for point clouds using IMU data.
+    
+    Buffers IMU data and uses it to correct point cloud distortion
+    caused by sensor motion during each scan.
+    
+    The deskewing process:
+    1. For each point, compute its timestamp within the scan
+    2. Interpolate IMU orientation at that timestamp
+    3. Compute relative rotation from scan reference time
+    4. Apply inverse rotation to "undo" the motion
+    
+    Note: This uses a combined node that receives both IMU and point clouds
+    to ensure proper synchronization between the two data streams.
+    
+    Example:
+        deskewer = PointCloudDeskewer()
+        graph = Graph.of(l2_decoder, deskewer.deskew)
+    """
+    
+    def __init__(self, buffer_duration_s: float = 0.1):
+        """Initialize deskewer.
+        
+        Args:
+            buffer_duration_s: How much IMU history to keep (seconds)
+        """
+        self.buffer_duration_ns = int(buffer_duration_s * 1e9)
+        self.imu_buffer: list[ImuData] = []
+        self._first_cloud = True
+        self._stats_interval = 100
+        self._clouds_processed = 0
+        self._total_rotation_deg = 0.0
+        self._pending_clouds: list[PointCloud] = []
+    
+    def _add_imu(self, imu: ImuData) -> None:
+        """Add IMU sample to buffer."""
+        self.imu_buffer.append(imu)
+        
+        # Trim old data (keep more than buffer_duration to handle pending clouds)
+        if len(self.imu_buffer) > 1000:  # Hard limit
+            cutoff = imu.timestamp_ns - self.buffer_duration_ns * 2
+            while self.imu_buffer and self.imu_buffer[0].timestamp_ns < cutoff:
+                self.imu_buffer.pop(0)
+    
+    def _has_imu_coverage(self, start_ns: int, end_ns: int) -> bool:
+        """Check if IMU buffer covers the given time range."""
+        if len(self.imu_buffer) < 2:
+            return False
+        return (self.imu_buffer[0].timestamp_ns <= start_ns and 
+                self.imu_buffer[-1].timestamp_ns >= end_ns)
+    
+    def _find_imu_orientation(self, timestamp_ns: int) -> np.ndarray | None:
+        """Find interpolated IMU orientation at given timestamp.
+        
+        Returns:
+            Quaternion [x, y, z, w] or None if no data available.
+        """
+        if len(self.imu_buffer) < 2:
+            return None
+        
+        # Find bracketing IMU samples
+        for i in range(len(self.imu_buffer) - 1):
+            t0 = self.imu_buffer[i].timestamp_ns
+            t1 = self.imu_buffer[i + 1].timestamp_ns
+            
+            if t0 <= timestamp_ns <= t1:
+                # Interpolate
+                if t1 == t0:
+                    return self.imu_buffer[i].quaternion.copy()
+                
+                alpha = (timestamp_ns - t0) / (t1 - t0)
+                return _slerp(
+                    self.imu_buffer[i].quaternion,
+                    self.imu_buffer[i + 1].quaternion,
+                    alpha
+                )
+        
+        # Timestamp outside buffer range - return None (don't extrapolate)
+        return None
+    
+    def _deskew_cloud(self, cloud: PointCloud) -> tuple[PointCloud, float]:
+        """Deskew a single point cloud. Returns (deskewed_cloud, max_angle_deg)."""
+        # Get reference orientation at scan start
+        ref_quat = self._find_imu_orientation(cloud.timestamp_ns)
+        
+        if ref_quat is None:
+            return cloud, 0.0
+        
+        num_points = len(cloud.points)
+        deskewed_points = np.zeros_like(cloud.points)
+        ref_quat_inv = _quaternion_inverse(ref_quat)
+        max_angle = 0.0
+        
+        for i in range(num_points):
+            point_time_ns = cloud.timestamp_ns + int(i * cloud.time_increment * 1e9)
+            point_quat = self._find_imu_orientation(point_time_ns)
+            
+            if point_quat is None:
+                deskewed_points[i] = cloud.points[i]
+                continue
+            
+            # Compute relative rotation from ref to point
+            q_rel = _quaternion_multiply(point_quat, ref_quat_inv)
+            angle = 2 * np.arccos(np.clip(abs(q_rel[3]), 0, 1))
+            max_angle = max(max_angle, angle)
+            
+            # Apply inverse rotation to undo motion
+            R = _quaternion_to_rotation_matrix(q_rel)
+            deskewed_points[i] = R.T @ cloud.points[i]
+        
+        deskewed = PointCloud(
+            timestamp_ns=cloud.timestamp_ns,
+            seq=cloud.seq,
+            points=deskewed_points,
+            intensities=cloud.intensities,
+            ranges=cloud.ranges,
+            angles=cloud.angles,
+            time_increment=cloud.time_increment,
+        )
+        return deskewed, np.degrees(max_angle)
+    
+    async def buffer_imu(
+        self,
+        imu_in: Annotated[In[ImuData], "imu"],
+    ) -> None:
+        """Buffer IMU data for deskewing.
+        
+        This node just accumulates IMU samples. Run alongside deskew().
+        """
+        async for imu in imu_in:
+            self._add_imu(imu)
+    
+    async def deskew(
+        self,
+        pcl_in: Annotated[In[PointCloud], "pointclouds"],
+        pcl_out: Annotated[Out[PointCloud], "pointclouds_deskewed", PointCloudCodec()],
+    ) -> None:
+        """Apply motion compensation to point clouds.
+        
+        Uses IMU data buffered by buffer_imu(). Both nodes must run together.
+        
+        Example:
+            deskewer = PointCloudDeskewer()
+            graph = Graph.of(l2_decoder, deskewer.buffer_imu, deskewer.deskew, consumer)
+        """
+        print("🔄 Deskewer started")
+        skipped = 0
+        
+        async for cloud in pcl_in:
+            scan_end = cloud.timestamp_ns + int((len(cloud.points)-1) * cloud.time_increment * 1e9)
+            
+            # Check if we have IMU coverage
+            if not self._has_imu_coverage(cloud.timestamp_ns, scan_end):
+                # No coverage, pass through unchanged
+                await pcl_out.publish(cloud)
+                skipped += 1
+                continue
+            
+            # Deskew
+            deskewed, max_angle = self._deskew_cloud(cloud)
+            await pcl_out.publish(deskewed)
+            
+            self._clouds_processed += 1
+            self._total_rotation_deg += max_angle
+            
+            if self._first_cloud:
+                print(f"🔄 First deskew: {len(cloud.points)} pts, "
+                      f"max rot {max_angle:.4f}° (skipped {skipped} without IMU)")
+                self._first_cloud = False
+                
+            if self._clouds_processed % self._stats_interval == 0:
+                avg_rot = self._total_rotation_deg / self._clouds_processed
+                print(f"🔄 Deskewed {self._clouds_processed} clouds, "
+                      f"avg max rot {avg_rot:.4f}°")
+        
+        print(f"🔄 Deskewer stopped: {self._clouds_processed} deskewed, {skipped} skipped")
 
 
 # =============================================================================

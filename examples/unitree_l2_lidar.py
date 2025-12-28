@@ -60,6 +60,7 @@ def PointCloudCodec():
     """Create a codec for PointCloud dataclass.
     
     Uses DataclassCodec with NumpyArrayCodec for efficient zero-copy array handling.
+    This is best for disk storage (zero-copy reads from mmap).
     """
     from tinman.codecs import DataclassCodec, NumpyArrayCodec, IntCodec
     
@@ -71,6 +72,17 @@ def PointCloudCodec():
         'ranges': NumpyArrayCodec(),
         'angles': NumpyArrayCodec(),
     })
+
+
+def PointCloudMsgPackCodec():
+    """Create a MsgPack codec for PointCloud dataclass.
+    
+    Uses MsgPack with numpy extension for efficient serialization.
+    This is best for network streaming (WebSocket, etc).
+    """
+    from tinman.codecs import MsgPackDataclassCodec
+    
+    return MsgPackDataclassCodec(PointCloud)
 
 
 # =============================================================================

@@ -1,7 +1,13 @@
-"""Low-level node graph execution engine.
+"""Node graph execution engine.
 
-This module contains the core runtime for executing graphs of async nodes.
+This module contains the Graph class and runtime for executing graphs of async nodes.
 It handles channel wiring, subscription management, and concurrent execution.
+
+Example:
+    >>> from tinman import Graph
+    >>> 
+    >>> graph = Graph.of(producer, transformer, consumer)
+    >>> await graph.run()
 
 Shutdown behavior:
 - External shutdown (SIGINT/SIGTERM): All nodes are cancelled gracefully
@@ -17,8 +23,6 @@ Nodes should be cancellation-safe. Use try/finally for cleanup:
         except asyncio.CancelledError:
             # Optional: log cancellation
             raise  # Always re-raise
-
-For high-level utilities like logging and playback, see launcher.py.
 """
 
 from __future__ import annotations
@@ -82,6 +86,9 @@ class NodeSpec:
         name: Human-readable name for the node. If None, auto-derived from
               the function name. Used in error messages, logging context,
               and for selective playback.
+        subsystem: Optional subsystem identifier (e.g., "recording", "playback",
+                  "logging", "stats"). If None, treated as a user node.
+                  Used for grouping in visualizations.
     """
 
     node_fn: Callable
@@ -91,6 +98,7 @@ class NodeSpec:
     timer_param: str | None = None  # Parameter name for Timer injection
     daemon: bool = False  # If True, cancelled when non-daemon nodes complete
     name: str | None = None  # Human-readable name (auto-derived if None)
+    subsystem: str | None = None  # Subsystem identifier (None = user node)
 
 
 def daemon[F: Callable](node_fn: F) -> F:
@@ -389,87 +397,143 @@ def validate_nodes(
                 )
 
 
-async def run_nodes(
-    nodes: Sequence[Callable[..., Awaitable[Any]] | NodeSpec],
+@dataclass
+class Graph:
+    """A node graph for concurrent execution.
+    
+    Graph is the primary way to compose and run tinman pipelines. Create a graph
+    with `Graph.of()`, optionally transform it (e.g., add recording/playback),
+    then call `await graph.run()`.
+    
+    Attributes:
+        specs: List of NodeSpec objects describing the graph nodes.
+        timer: Timer for playback modes (None for live/real-time execution).
+    
+    Example:
+        >>> from tinman import Graph
+        >>> 
+        >>> # Create and run a pipeline
+        >>> graph = Graph.of(producer, transformer, consumer)
+        >>> await graph.run()
+        >>> 
+        >>> # Add nodes via transforms
+        >>> graph = Graph.of(producer, consumer)
+        >>> graph = Graph.of(*graph.specs, recording_node)
+    """
+    specs: list[NodeSpec]
+    timer: Timer | None = None
+    
+    @classmethod
+    def of(cls, *nodes: Callable[..., Awaitable[Any]] | NodeSpec) -> "Graph":
+        """Create a graph from node functions or NodeSpecs.
+        
+        Parses node signatures to extract channel information and validates
+        that all nodes are async callables.
+        
+        Args:
+            *nodes: Node functions or NodeSpec objects.
+            
+        Returns:
+            A new Graph with populated specs.
+            
+        Raises:
+            TypeError: If any node is not an async callable.
+            
+        Example:
+            >>> graph = Graph.of(producer, transformer, consumer)
+            >>> graph = Graph.of(*existing_graph.specs, new_node)
+        """
+        # Validate all are async callables
+        for node in nodes:
+            if isinstance(node, NodeSpec):
+                if not asyncio.iscoroutinefunction(node.node_fn):
+                    raise TypeError(
+                        f"{node.node_fn} in NodeSpec must be an async function or method. "
+                        f"If using a class, pass instance.run not the instance itself."
+                    )
+            elif not asyncio.iscoroutinefunction(node):
+                raise TypeError(
+                    f"{node} must be an async function or method. "
+                    f"If using a class, pass instance.run not the instance itself."
+                )
+        
+        # Parse signatures and assign names
+        specs = get_node_specs(list(nodes))
+        
+        return cls(specs)
+    
+    @property
+    def channel_names(self) -> set[str]:
+        """All output channel names in the graph."""
+        names: set[str] = set()
+        for spec in self.specs:
+            for _param, (channel_name, _codec) in spec.outputs.items():
+                names.add(channel_name)
+        return names
+    
+    async def run(
+        self,
+        shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+        install_signal_handlers: bool = True,
+    ) -> None:
+        """Execute the graph.
+        
+        Runs all nodes concurrently until completion. Handles signal-based
+        shutdown (SIGINT/SIGTERM) gracefully.
+        
+        Shutdown behavior:
+        - SIGINT/SIGTERM: All nodes are cancelled gracefully, then returns normally
+        - Natural completion: When all non-daemon nodes complete, daemons are cancelled
+        - Any node raises: All nodes are cancelled, exception propagates
+        - External cancellation: CancelledError propagates after cleanup
+        
+        Args:
+            shutdown_timeout: Seconds to wait for graceful shutdown before force-cancelling.
+                   Default is 5.0 seconds.
+            install_signal_handlers: If True, install SIGINT/SIGTERM handlers for graceful
+                   shutdown. Set to False when running in contexts that manage their own
+                   signals (e.g., pytest, nested event loops). Default is True.
+        
+        Raises:
+            ValueError: If channel configuration is invalid (e.g., missing input producers).
+            asyncio.CancelledError: If the caller cancels the run task.
+        
+        Example:
+            >>> await graph.run()
+            >>> # In tests (no signal handlers)
+            >>> await graph.run(install_signal_handlers=False)
+        """
+        await _run_graph(
+            self.specs,
+            timer=self.timer,
+            shutdown_timeout=shutdown_timeout,
+            install_signal_handlers=install_signal_handlers,
+        )
+
+
+async def _run_graph(
+    specs: list[NodeSpec],
     timer: Timer | None = None,
     shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
     install_signal_handlers: bool = True,
 ) -> None:
-    """Run a graph of nodes, wiring their channels and executing them concurrently.
-
-    This is the core execution engine that wires together async nodes based on
-    their channel annotations, then executes them concurrently.
-
-    Shutdown behavior:
-    - SIGINT/SIGTERM: All nodes are cancelled gracefully, then returns normally
-    - Natural completion: When all non-daemon nodes complete, daemons are cancelled
-    - Any node raises: All nodes are cancelled, exception propagates
-    - External cancellation: CancelledError propagates after cleanup
-
-    Nodes should be cancellation-safe. Use try/finally for cleanup.
-
-    Args:
-        nodes: List of async callables (functions, bound methods, or NodeSpec objects).
-               Each should have annotated parameters for channels:
-               - Inputs: Annotated[In[T], "channel_name"]
-               - Outputs: Annotated[Out[T], "channel_name", codec_instance]
-               - All channels: dict[str, In] (for monitoring/logging nodes)
-               - Timer: Timer (for time access)
-        timer: Optional Timer instance to inject into nodes that request it.
-               If None, a default ScaledTimer (real-time) is created.
-        shutdown_timeout: Seconds to wait for graceful shutdown before force-cancelling.
-               Default is 5.0 seconds.
-        install_signal_handlers: If True, install SIGINT/SIGTERM handlers for graceful
-               shutdown. Set to False when running in contexts that manage their own
-               signals (e.g., pytest, nested event loops). Default is True.
-
-    Raises:
-        TypeError: If nodes are not async callables.
-        ValueError: If channel configuration is invalid (e.g., missing input producers).
-        asyncio.CancelledError: If the caller cancels the run_nodes task.
-
-    Example:
-        >>> # Simple pipeline - Ctrl+C returns cleanly
-        >>> await run_nodes([producer, consumer])
-
-        >>> # With custom timer
-        >>> timer = FastForwardTimer(start_time=1_000_000_000)
-        >>> await run_nodes([producer, consumer], timer=timer)
-        
-        >>> # In tests (no signal handlers)
-        >>> await run_nodes([producer, consumer], install_signal_handlers=False)
-    """    
+    """Internal implementation of graph execution.
+    
+    This is the core execution engine that wires together nodes based on
+    their channel specs, then executes them concurrently.
+    """
     # Create default timer if not provided
     if timer is None:
         timer = ScaledTimer()
 
-    # Validate all are async callables (or NodeSpec objects)
-    for node in nodes:
-        if isinstance(node, NodeSpec):
-            # NodeSpec wraps a node_fn - validate that
-            if not asyncio.iscoroutinefunction(node.node_fn):
-                raise TypeError(
-                    f"{node.node_fn} in NodeSpec must be an async function or method. "
-                    f"If using a class, pass instance.run not the instance itself."
-                )
-        elif not asyncio.iscoroutinefunction(node):
-            raise TypeError(
-                f"{node} must be an async function or method. "
-                f"If using a class, pass instance.run not the instance itself."
-            )
-
-    # Parse all node signatures to find inputs and outputs
-    specs = get_node_specs(nodes)
-    
     # Validate the graph structure
     validate_nodes(specs)
     
     # Build node info dictionary
     # (name, inputs, outputs, all_channels_param, timer_param, kwargs)
-    # Note: spec.name is always set by get_node_specs via _assign_unique_names
     node_info: dict[Callable, tuple[str, dict, dict, str | None, str | None, dict[str, Any]]] = {}
     for spec in specs:
-        assert spec.name is not None  # Guaranteed by _assign_unique_names
+        assert spec.name is not None  # Guaranteed by get_node_specs via _assign_unique_names
         node_info[spec.node_fn] = (spec.name, spec.inputs, spec.outputs, spec.all_channels_param, spec.timer_param, {})
 
     # Build runtime channels for all node outputs
@@ -656,3 +720,31 @@ async def run_nodes(
                     loop.remove_signal_handler(sig)
             except (ValueError, OSError, NotImplementedError):
                 pass
+
+
+async def run_nodes(
+    nodes: Sequence[Callable[..., Awaitable[Any]] | NodeSpec],
+    timer: Timer | None = None,
+    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+    install_signal_handlers: bool = True,
+) -> None:
+    """Run a graph of nodes, wiring their channels and executing them concurrently.
+
+    DEPRECATED: Use Graph.of(*nodes).run() instead.
+    
+    This function is kept for backward compatibility. New code should use:
+        graph = Graph.of(producer, consumer)
+        await graph.run()
+
+    Args:
+        nodes: List of async callables or NodeSpec objects.
+        timer: Optional Timer instance for virtual time.
+        shutdown_timeout: Seconds to wait for graceful shutdown.
+        install_signal_handlers: If True, install signal handlers.
+    """
+    graph = Graph.of(*nodes)
+    graph.timer = timer
+    await graph.run(
+        shutdown_timeout=shutdown_timeout,
+        install_signal_handlers=install_signal_handlers,
+    )

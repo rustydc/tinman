@@ -11,14 +11,13 @@ from .runtime import NodeSpec as NodeSpec
 from .runtime import daemon as daemon
 from .runtime import get_node_specs as get_node_specs
 from .runtime import get_current_node_name as get_current_node_name
+from .runtime import Graph as Graph
 from .runtime import validate_nodes as validate_nodes
 from .timer import Timer as Timer
 from .timer import ScaledTimer as ScaledTimer
 from .timer import FastForwardTimer as FastForwardTimer
 from .timer import create_timer as create_timer
 
-# Launcher (Graph API)
-from .launcher import Graph as Graph
 
 # Recording and playback
 from .recording import create_recording_node as create_recording_node
@@ -48,6 +47,13 @@ from .stats import with_stats as with_stats
 # Graph visualization
 from .graphviz import generate_dot as generate_dot
 from .graphviz import write_dot as write_dot
+
+# Web viewer (optional - requires websockets)
+try:
+    from .web import WebSocketServer as WebSocketServer
+    from .web import create_websocket_server as create_websocket_server
+except ImportError:
+    pass
 
 # Codecs
 from . import codecs as codecs

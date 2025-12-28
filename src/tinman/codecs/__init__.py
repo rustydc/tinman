@@ -49,6 +49,12 @@ try:
 except ImportError:
     pass
 
+# Optional: MsgPack codec (requires msgpack)
+try:
+    from .msgpack import MsgPackCodec, MsgPackDataclassCodec
+except ImportError:
+    pass
+
 # Optional: GeoPandas codec (requires geopandas)
 try:
     from .geopandas import GeoDataFrameCodec
@@ -67,6 +73,9 @@ __all__ = [
     "GeoDataFrameCodec",
     # Protocol Buffer codec
     "ProtobufCodec",
+    # MsgPack codec (optional)
+    "MsgPackCodec",
+    "MsgPackDataclassCodec",
     # Composite codec utilities
     "DataclassCodec",
     "DictCodec",

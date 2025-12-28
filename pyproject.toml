@@ -27,6 +27,14 @@ viewer = [
     "qasync>=0.27",
     "fastplotlib>=0.2",
 ]
+web = [
+    "numpy>=1.24",
+    "websockets>=14.0",
+    "msgpack>=1.0",
+]
+msgpack = [
+    "msgpack>=1.0",
+]
 
 [dependency-groups]
 dev = [

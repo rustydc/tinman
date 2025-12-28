@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tinman Channel Viewer</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #1a1a2e; 
+            color: #eee;
+            padding: 20px;
+        }
+        h1 { margin-bottom: 20px; color: #00d4ff; }
+        .container { display: flex; gap: 20px; }
+        .sidebar { 
+            width: 250px; 
+            background: #16213e; 
+            padding: 15px; 
+            border-radius: 8px;
+        }
+        .main { flex: 1; }
+        .channel-list { list-style: none; }
+        .channel-item {
+            padding: 10px;
+            margin: 5px 0;
+            background: #0f3460;
+            border-radius: 4px;
+            cursor: pointer;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .channel-item:hover { background: #1a4a7a; }
+        .channel-item.subscribed { background: #0a5a2a; }
+        .channel-item .count { 
+            font-size: 12px; 
+            color: #888; 
+        }
+        .status {
+            padding: 10px;
+            margin-bottom: 15px;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        .status.connected { background: #0a5a2a; }
+        .status.disconnected { background: #5a0a0a; }
+        .status.connecting { background: #5a5a0a; }
+        .data-panel {
+            background: #16213e;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 15px;
+        }
+        .data-panel h3 { 
+            color: #00d4ff; 
+            margin-bottom: 10px;
+            display: flex;
+            justify-content: space-between;
+        }
+        .data-panel h3 .hz { font-size: 14px; color: #888; }
+        .data-content {
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 12px;
+            background: #0a0a1a;
+            padding: 10px;
+            border-radius: 4px;
+            max-height: 300px;
+            overflow: auto;
+            white-space: pre-wrap;
+        }
+        .controls { margin-bottom: 15px; }
+        .controls input {
+            padding: 8px 12px;
+            border: none;
+            border-radius: 4px;
+            background: #0f3460;
+            color: #fff;
+            margin-right: 10px;
+        }
+        .controls button {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 4px;
+            background: #00d4ff;
+            color: #000;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        .controls button:hover { background: #00a8cc; }
+        
+        /* Log pane styles */
+        .log-pane {
+            background: #0a0a1a;
+            border-radius: 8px;
+            margin-bottom: 15px;
+            overflow: hidden;
+        }
+        .log-pane-header {
+            background: #16213e;
+            padding: 10px 15px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .log-pane-header h3 {
+            color: #00d4ff;
+            margin: 0;
+        }
+        .log-pane-header .log-count {
+            font-size: 12px;
+            color: #888;
+        }
+        .log-content {
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 12px;
+            padding: 10px;
+            max-height: 300px;
+            overflow-y: auto;
+            line-height: 1.4;
+        }
+        .log-entry {
+            margin-bottom: 2px;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .log-time { color: #666; }
+        .log-sep { color: #4a90d9; }
+        .log-msg { color: #ddd; }
+        .log-level-D { color: #666; }
+        .log-level-I { color: #4ade80; }
+        .log-level-W { color: #fbbf24; }
+        .log-level-E { color: #f87171; }
+        .log-level-C { color: #f87171; font-weight: bold; }
+        .log-exc { color: #f87171; margin-left: 20px; }
+        
+        /* Node colors - matching Python's _node_color hash */
+        .node-color-0 { color: #22d3ee; }
+        .node-color-1 { color: #a78bfa; }
+        .node-color-2 { color: #f472b6; }
+        .node-color-3 { color: #fb923c; }
+        .node-color-4 { color: #4ade80; }
+        .node-color-5 { color: #60a5fa; }
+    </style>
+    <!-- Load msgpack from CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/@msgpack/msgpack@3.0.0-beta2/dist.es5+umd/msgpack.min.js"></script>
+</head>
+<body>
+    <h1>🔌 Tinman Channel Viewer</h1>
+    
+    <div class="controls">
+        <input type="text" id="ws-url" value="ws://localhost:8765" placeholder="WebSocket URL">
+        <button onclick="connect()">Connect</button>
+        <button onclick="disconnect()">Disconnect</button>
+    </div>
+    
+    <!-- Log pane at top -->
+    <div class="log-pane" id="log-pane" style="display: none;">
+        <div class="log-pane-header">
+            <h3>📋 Logs</h3>
+            <span class="log-count" id="log-count">0 messages</span>
+        </div>
+        <div class="log-content" id="log-content">
+            <!-- Log entries will be added here -->
+        </div>
+    </div>
+    
+    <div class="container">
+        <div class="sidebar">
+            <div id="status" class="status disconnected">Disconnected</div>
+            <h3 style="margin-bottom: 10px;">Channels</h3>
+            <ul id="channel-list" class="channel-list">
+                <li class="channel-item" style="color: #666;">Connect to see channels</li>
+            </ul>
+        </div>
+        <div class="main" id="data-panels">
+            <!-- Data panels will be added here -->
+        </div>
+    </div>
+
+    <script>
+        // Extension type code for numpy arrays (must match Python)
+        const EXT_NUMPY = 1;
+        
+        // Log level constants (matching Python logging)
+        const LOG_LEVELS = {
+            10: { char: 'D', cls: 'log-level-D' },  // DEBUG
+            20: { char: 'I', cls: 'log-level-I' },  // INFO
+            30: { char: 'W', cls: 'log-level-W' },  // WARNING
+            40: { char: 'E', cls: 'log-level-E' },  // ERROR
+            50: { char: 'C', cls: 'log-level-C' },  // CRITICAL
+        };
+        
+        let logCount = 0;
+        const MAX_LOG_ENTRIES = 500;  // Keep last N entries
+        
+        // Create msgpack decoder with numpy extension support
+        const extensionCodec = new MessagePack.ExtensionCodec();
+        extensionCodec.register({
+            type: EXT_NUMPY,
+            decode: (data) => {
+                const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+                let offset = 0;
+                
+                // Read dtype
+                const dtypeLen = view.getUint8(offset);
+                offset += 1;
+                const dtypeStr = new TextDecoder().decode(data.slice(offset, offset + dtypeLen));
+                offset += dtypeLen;
+                
+                // Read shape
+                const ndim = view.getUint8(offset);
+                offset += 1;
+                const shape = [];
+                for (let i = 0; i < ndim; i++) {
+                    shape.push(view.getUint32(offset, true));  // little-endian
+                    offset += 4;
+                }
+                
+                // Calculate total size
+                const size = shape.reduce((a, b) => a * b, 1);
+                
+                // Create typed array from remaining data
+                const arrayData = new Uint8Array(data.buffer, data.byteOffset + offset);
+                let arr;
+                
+                // Map numpy dtype to TypedArray
+                if (dtypeStr.includes('f4') || dtypeStr === '<f4' || dtypeStr === 'float32') {
+                    arr = new Float32Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else if (dtypeStr.includes('f8') || dtypeStr === '<f8' || dtypeStr === 'float64') {
+                    arr = new Float64Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else if (dtypeStr.includes('i4') || dtypeStr === '<i4' || dtypeStr === 'int32') {
+                    arr = new Int32Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else if (dtypeStr.includes('i2') || dtypeStr === '<i2' || dtypeStr === 'int16') {
+                    arr = new Int16Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else if (dtypeStr.includes('u1') || dtypeStr === '|u1' || dtypeStr === 'uint8') {
+                    arr = new Uint8Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else if (dtypeStr.includes('u2') || dtypeStr === '<u2' || dtypeStr === 'uint16') {
+                    arr = new Uint16Array(arrayData.buffer, arrayData.byteOffset, size);
+                } else {
+                    // Default to raw bytes
+                    arr = new Uint8Array(arrayData.buffer, arrayData.byteOffset, size);
+                }
+                
+                return { data: arr, shape: shape, dtype: dtypeStr };
+            }
+        });
+        
+        let ws = null;
+        let subscriptions = new Set();
+        let channelCounts = {};
+        let channelLastTime = {};
+        let channelHz = {};
+        
+        function connect() {
+            const url = document.getElementById('ws-url').value;
+            setStatus('connecting', 'Connecting...');
+            
+            ws = new WebSocket(url);
+            ws.binaryType = 'arraybuffer';
+            
+            ws.onopen = () => {
+                setStatus('connected', 'Connected');
+                // Request available channels by subscribing to nothing
+                ws.send(JSON.stringify({subscribe: []}));
+            };
+            
+            ws.onclose = () => {
+                setStatus('disconnected', 'Disconnected');
+                ws = null;
+            };
+            
+            ws.onerror = (e) => {
+                setStatus('disconnected', 'Error');
+                console.error('WebSocket error:', e);
+            };
+            
+            ws.onmessage = (event) => {
+                if (typeof event.data === 'string') {
+                    // JSON control message
+                    const msg = JSON.parse(event.data);
+                    if (msg.available) {
+                        updateChannelList(msg.available);
+                    }
+                } else {
+                    // Binary msgpack data message
+                    handleBinaryMessage(event.data);
+                }
+            };
+        }
+        
+        function disconnect() {
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        }
+        
+        function setStatus(cls, text) {
+            const el = document.getElementById('status');
+            el.className = 'status ' + cls;
+            el.textContent = text;
+        }
+        
+        function updateChannelList(channels) {
+            const list = document.getElementById('channel-list');
+            list.innerHTML = '';
+            
+            // Auto-subscribe to logs if available
+            if (channels.includes('logs') && !subscriptions.has('logs')) {
+                subscriptions.add('logs');
+                ws.send(JSON.stringify({subscribe: ['logs']}));
+                document.getElementById('log-pane').style.display = 'block';
+            }
+            
+            channels.forEach(ch => {
+                // Skip logs in the channel list (it has its own pane)
+                if (ch === 'logs') return;
+                
+                const li = document.createElement('li');
+                li.className = 'channel-item' + (subscriptions.has(ch) ? ' subscribed' : '');
+                li.innerHTML = `
+                    <span>${ch}</span>
+                    <span class="count" id="count-${ch}">0</span>
+                `;
+                li.onclick = () => toggleSubscription(ch);
+                list.appendChild(li);
+            });
+        }
+        
+        function toggleSubscription(channel) {
+            if (subscriptions.has(channel)) {
+                subscriptions.delete(channel);
+                ws.send(JSON.stringify({unsubscribe: [channel]}));
+                removeDataPanel(channel);
+            } else {
+                subscriptions.add(channel);
+                ws.send(JSON.stringify({subscribe: [channel]}));
+                addDataPanel(channel);
+            }
+            // Update UI
+            document.querySelectorAll('.channel-item').forEach(el => {
+                const name = el.querySelector('span').textContent;
+                el.classList.toggle('subscribed', subscriptions.has(name));
+            });
+        }
+        
+        function addDataPanel(channel) {
+            const panels = document.getElementById('data-panels');
+            const panel = document.createElement('div');
+            panel.className = 'data-panel';
+            panel.id = 'panel-' + channel;
+            panel.innerHTML = `
+                <h3>${channel} <span class="hz" id="hz-${channel}">-- Hz</span></h3>
+                <div class="data-content" id="data-${channel}">Waiting for data...</div>
+            `;
+            panels.appendChild(panel);
+        }
+        
+        function removeDataPanel(channel) {
+            const panel = document.getElementById('panel-' + channel);
+            if (panel) panel.remove();
+        }
+        
+        function handleBinaryMessage(buffer) {
+            try {
+                // Decode msgpack message
+                const msg = MessagePack.decode(new Uint8Array(buffer), { extensionCodec });
+                
+                const channel = msg.channel;
+                const timestamp = msg.timestamp;
+                const data = msg.data;
+                
+                // Special handling for logs channel
+                if (channel === 'logs') {
+                    appendLogEntry(data);
+                    return;
+                }
+                
+                // Update display for other channels
+                updateDataPanel(channel, timestamp, data);
+                updateHz(channel);
+            } catch (e) {
+                console.error('Failed to decode message:', e);
+            }
+        }
+        
+        function formatValue(value, indent = '') {
+            if (value === null || value === undefined) {
+                return 'null';
+            }
+            if (typeof value === 'object' && value.data && value.shape && value.dtype) {
+                // NumPy array
+                const shape = value.shape.join('×');
+                const preview = Array.from(value.data.slice(0, 5)).map(x => 
+                    typeof x === 'number' ? x.toFixed(3) : x
+                ).join(', ');
+                return `${value.dtype}[${shape}] = [${preview}${value.data.length > 5 ? '...' : ''}]`;
+            }
+            if (Array.isArray(value)) {
+                if (value.length <= 5) {
+                    return JSON.stringify(value);
+                }
+                return `[${value.slice(0, 5).join(', ')}... (${value.length} items)]`;
+            }
+            if (typeof value === 'object') {
+                // Nested object - format recursively
+                const entries = Object.entries(value);
+                if (entries.length === 0) return '{}';
+                const inner = entries.map(([k, v]) => 
+                    `${indent}  ${k}: ${formatValue(v, indent + '  ')}`
+                ).join('\n');
+                return `{\n${inner}\n${indent}}`;
+            }
+            return JSON.stringify(value);
+        }
+        
+        function updateDataPanel(channel, timestamp, data) {
+            const el = document.getElementById('data-' + channel);
+            if (!el) return;
+            
+            // Format timestamp
+            const timeMs = timestamp / 1e6;  // ns to ms
+            const timeSec = (timestamp / 1e9).toFixed(3);
+            
+            // Format the data for display
+            let content = `Timestamp: ${timeSec}s\n\n`;
+            
+            // Format data recursively
+            if (typeof data === 'object' && data !== null) {
+                for (const [key, value] of Object.entries(data)) {
+                    content += `${key}: ${formatValue(value)}\n`;
+                }
+            } else {
+                content += `value: ${formatValue(data)}\n`;
+            }
+            
+            el.textContent = content;
+            
+            // Update count
+            channelCounts[channel] = (channelCounts[channel] || 0) + 1;
+            const countEl = document.getElementById('count-' + channel);
+            if (countEl) countEl.textContent = channelCounts[channel];
+        }
+        
+        function updateHz(channel) {
+            const now = performance.now();
+            const last = channelLastTime[channel];
+            
+            if (last) {
+                const dt = (now - last) / 1000;
+                const hz = 1 / dt;
+                // Exponential moving average
+                channelHz[channel] = channelHz[channel] 
+                    ? 0.9 * channelHz[channel] + 0.1 * hz 
+                    : hz;
+                
+                const hzEl = document.getElementById('hz-' + channel);
+                if (hzEl) hzEl.textContent = channelHz[channel].toFixed(1) + ' Hz';
+            }
+            
+            channelLastTime[channel] = now;
+        }
+        
+        // Simple hash for node name coloring (matching Python's _node_color)
+        function hashString(str) {
+            let hash = 0;
+            for (let i = 0; i < str.length; i++) {
+                hash = ((hash << 5) - hash) + str.charCodeAt(i);
+                hash |= 0;
+            }
+            return Math.abs(hash);
+        }
+        
+        function appendLogEntry(entry) {
+            const container = document.getElementById('log-content');
+            
+            // Format timestamp: HH:MM:SS.ffffff
+            const totalSeconds = entry.timestamp_ns / 1e9;
+            const date = new Date(totalSeconds * 1000);
+            const hours = date.getHours().toString().padStart(2, '0');
+            const mins = date.getMinutes().toString().padStart(2, '0');
+            const secs = date.getSeconds().toString().padStart(2, '0');
+            const micros = Math.floor((totalSeconds % 1) * 1e6).toString().padStart(6, '0');
+            const timeStr = `${hours}:${mins}:${secs}.${micros}`;
+            
+            // Get level info
+            const levelInfo = LOG_LEVELS[entry.level] || { char: '?', cls: 'log-level-D' };
+            
+            // Get node color class
+            const nodeColor = entry.node_name ? `node-color-${hashString(entry.node_name) % 6}` : '';
+            const nodeName = entry.node_name || '';
+            
+            // Create log entry element
+            const div = document.createElement('div');
+            div.className = 'log-entry';
+            
+            // Build the formatted line: HH:MM:SS.ffffff·L·node❳ message
+            div.innerHTML = `<span class="log-time">${timeStr}</span><span class="log-sep">·</span><span class="${levelInfo.cls}">${levelInfo.char}</span><span class="log-sep">·</span><span class="log-node ${nodeColor}">${nodeName}</span><span class="log-sep">❳ </span><span class="log-msg">${escapeHtml(entry.message)}</span>`;
+            
+            // Add exception text if present
+            if (entry.exc_text) {
+                const excDiv = document.createElement('div');
+                excDiv.className = 'log-exc';
+                excDiv.textContent = entry.exc_text;
+                div.appendChild(excDiv);
+            }
+            
+            container.appendChild(div);
+            
+            // Auto-scroll to bottom
+            container.scrollTop = container.scrollHeight;
+            
+            // Trim old entries
+            while (container.children.length > MAX_LOG_ENTRIES) {
+                container.removeChild(container.firstChild);
+            }
+            
+            // Update count
+            logCount++;
+            document.getElementById('log-count').textContent = `${logCount} messages`;
+        }
+        
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+    </script>
+</body>
+</html>

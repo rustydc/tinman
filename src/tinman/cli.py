@@ -21,13 +21,14 @@ from typing import Annotated
 
 import cyclopts
 
-from .launcher import Graph
+from .graphviz import graph_to_dot
+from .runtime import Graph
 from .playback import with_playback
-from .recording import create_recording_node
+from .recording import with_recording
 from .runtime import NodeSpec, run_nodes
 from .oblog import enable_pickle_codec
-from .logging import log_capture_context, create_log_printer
-from .stats import create_stats_node
+from .logging import with_log_capture
+from .stats import with_stats
 
 app = cyclopts.App(
     name="tinman",
@@ -288,27 +289,29 @@ def run(
     # Set root logger level to allow log capture at the specified level
     if capture_logs:
         logging.getLogger().setLevel(level)
-    with log_capture_context(capture_logs, channel=log_channel, level=level) as log_nodes:
-        # Add log capture nodes
-        g.nodes.extend(log_nodes)
-        
-        # Add log printer if we're capturing logs
-        if capture_logs:
-            g.nodes.append(create_log_printer(log_channel))
-        
-        # Add stats if requested (timeline implies stats)
-        if stats or timeline is not None:
-            g.nodes.append(create_stats_node(daemon=True, timeline_svg=timeline))
-        
-        # Add recording
-        if effective_log_dir is not None:
-            g.nodes.append(create_recording_node(effective_log_dir, g.nodes))
-        
-        # If --graph specified, output DOT
-        if graph is not None:
-            graph.write_text(g.to_dot())
-        
-        asyncio.run(g.run())
+    
+    # Apply transforms in order
+    # 1. Log capture (must be first so other nodes can log)
+    if capture_logs:
+        g = with_log_capture(
+            channel=log_channel,
+            level=level,
+            print_logs=True,
+        )(g)
+    
+    # 2. Stats
+    if stats or timeline is not None:
+        g = with_stats(timeline_svg=timeline)(g)
+    
+    # 3. Recording (must be last to capture all channels)
+    if effective_log_dir is not None:
+        g = with_recording(effective_log_dir)(g)
+    
+    # If --graph specified, output DOT
+    if graph is not None:
+        graph.write_text(graph_to_dot(g))
+    
+    asyncio.run(g.run())
 
 
 def _parse_duration(value: str) -> float:
@@ -449,49 +452,48 @@ def playback(
     
     # Check if logs channel will exist (from capture or recorded)
     has_recorded_logs = (from_ / f"{log_channel}.blog").exists()
-    has_logs_channel = capture_logs or has_recorded_logs
     
     level = getattr(logging, log_level.upper(), logging.INFO)
     # Set root logger level to allow log capture at the specified level
     if capture_logs:
         logging.getLogger().setLevel(level)
-    with log_capture_context(
-        capture_logs,
-        channel=log_channel,
-        level=level,
-        use_virtual_time=False,  # Timer factory is installed by with_playback
-    ) as log_nodes:
-        # Add log capture nodes
-        g.nodes.extend(log_nodes)
-        
-        # Add log printer if logs channel exists
-        if has_logs_channel:
-            g.nodes.append(create_log_printer(log_channel))
-        
-        # Add stats if requested (timeline implies stats)
-        if stats or timeline is not None:
-            g.nodes.append(create_stats_node(daemon=True, timeline_svg=timeline))
-        
-        # Add recording if log_dir specified
-        if log_dir is not None:
-            g.nodes.append(create_recording_node(log_dir, g.nodes))
-        
-        # Apply playback transform
-        g = with_playback(
-            from_,
-            speed=speed,
-            use_virtual_time_logs=use_virtual_time,
-            start_offset=start_offset,
-            end_offset=end_offset,
+    
+    # Apply transforms in order
+    # 1. Log capture (if enabled)
+    if capture_logs:
+        g = with_log_capture(
+            channel=log_channel,
+            level=level,
+            print_logs=True,  # Also print logs we capture
         )(g)
-        
-        # If --graph specified, output DOT
-        if graph is not None:
-            graph.write_text(g.to_dot())
-        
-        # Run
-        asyncio.run(g.run())
-
+    elif has_recorded_logs:
+        # Not capturing, but we have recorded logs - add a printer for them
+        from .logging import create_log_printer
+        g = Graph(list(g.specs) + [create_log_printer(log_channel, subsystem="logging")], g.timer)
+    
+    # 2. Stats
+    if stats or timeline is not None:
+        g = with_stats(timeline_svg=timeline)(g)
+    
+    # 3. Recording if log_dir specified
+    if log_dir is not None:
+        g = with_recording(log_dir)(g)
+    
+    # 4. Playback transform (should be applied last, prepends playback nodes)
+    g = with_playback(
+        from_,
+        speed=speed,
+        use_virtual_time_logs=use_virtual_time,
+        start_offset=start_offset,
+        end_offset=end_offset,
+    )(g)
+    
+    # If --graph specified, output DOT
+    if graph is not None:
+        graph.write_text(graph_to_dot(g))
+    
+    # Run
+    asyncio.run(g.run())
 
 @app.command
 def logs(
@@ -545,9 +547,141 @@ def logs(
     min_level = getattr(logging, level.upper(), logging.DEBUG)
     
     # Use playback with a filtered log printer
+    from .logging import create_log_printer
     g = Graph.of(create_log_printer(channel, node_filter=node, min_level=min_level))
     g = with_playback(from_, speed=speed)(g)
     asyncio.run(g.run())
+
+
+@app.command
+def serve(
+    nodes: tuple[str, ...],
+    *,
+    host: str = "localhost",
+    port: int = 8765,
+    wait: bool = False,
+    log_dir: Path | None = None,
+    no_log: bool = False,
+    pickle: bool = False,
+    capture_logs: bool = True,
+    log_level: str = "INFO",
+    log_channel: str = "logs",
+    stats: bool = False,
+    timeline: Path | None = None,
+    graph: Path | None = None,
+) -> None:
+    """Run a node graph with a WebSocket server for live viewing.
+
+    This starts a WebSocket server that streams channel data to connected
+    web clients. Open the viewer URL in a browser to see live data.
+
+    Parameters
+    ----------
+    nodes
+        One or more node specs in 'module:node1,node2' format.
+    host
+        Host to bind the WebSocket server to. Default: localhost.
+    port
+        Port for the WebSocket server. Default: 8765.
+    wait
+        Wait for a WebSocket client to connect before starting the graph.
+        Useful for ensuring no data is missed at startup.
+    log_dir
+        Directory to log all output channels. Default: ~/.tinman/logs/TIMESTAMP/
+    no_log
+        Disable logging to disk entirely.
+    pickle
+        Enable PickleCodec for arbitrary Python objects (security risk with untrusted data).
+    capture_logs
+        Capture Python logging output to a channel.
+    log_level
+        Minimum log level to capture. Default: INFO.
+    log_channel
+        Channel name for captured logs. Default: "logs".
+    stats
+        Print channel statistics on exit.
+    timeline
+        Save a timeline SVG visualization to this path. Implies --stats.
+    graph
+        Output a Graphviz DOT file of the node graph.
+
+    Examples
+    --------
+    $ tinman serve myapp.nodes:producer,consumer
+    $ tinman serve myapp:nodes --port 9000
+    $ tinman serve myapp:nodes --wait  # wait for viewer to connect
+    $ tinman serve myapp:nodes --host 0.0.0.0 --port 8080  # allow external connections
+    """
+    try:
+        from .web import WebSocketServer
+    except ImportError:
+        print("Error: WebSocket support requires 'websockets' and 'msgpack' packages.", file=sys.stderr)
+        print("Install with: pip install 'tinman[web]'", file=sys.stderr)
+        sys.exit(1)
+    
+    if pickle:
+        enable_pickle_codec()
+    
+    # Determine log directory
+    if no_log:
+        effective_log_dir = None
+    elif log_dir is not None:
+        effective_log_dir = log_dir
+    else:
+        _cleanup_old_log_dirs()
+        effective_log_dir = _get_default_log_dir()
+    
+    node_list = load_nodes(nodes)
+    
+    # Build graph from user nodes
+    g = Graph.of(*node_list)
+    
+    level = getattr(logging, log_level.upper(), logging.INFO)
+    if capture_logs:
+        logging.getLogger().setLevel(level)
+    
+    # Apply transforms in order
+    if capture_logs:
+        g = with_log_capture(
+            channel=log_channel,
+            level=level,
+            print_logs=True,
+        )(g)
+    
+    if stats or timeline is not None:
+        g = with_stats(timeline_svg=timeline)(g)
+    
+    if effective_log_dir is not None:
+        g = with_recording(effective_log_dir)(g)
+    
+    if graph is not None:
+        graph.write_text(graph_to_dot(g))
+    
+    # Print viewer URL
+    viewer_path = Path(__file__).parent / "static" / "viewer.html"
+    if viewer_path.exists():
+        print(f"Open viewer: file://{viewer_path}")
+    
+    async def run_with_server():
+        nonlocal g
+        # Create and start WebSocket server
+        server = WebSocketServer(host=host, port=port)
+        await server.start()
+        
+        # Add server node to graph
+        g = Graph(list(g.specs) + [server.as_node()], g.timer)
+        
+        if wait:
+            print("⏳ Waiting for WebSocket client to subscribe...")
+            await server.wait_for_subscription()
+            print("✅ Client subscribed! Starting graph...")
+        
+        try:
+            await g.run()
+        finally:
+            await server.stop()
+    
+    asyncio.run(run_with_server())
 
 
 @app.command

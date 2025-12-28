@@ -42,6 +42,7 @@ from .runtime import NodeSpec, get_current_node_name
 from .timer import Timer
 
 if TYPE_CHECKING:
+    from .runtime import Graph
     from rich.console import Console
     from rich.text import Text
 
@@ -255,6 +256,7 @@ class LogHandler(logging.Handler):
         level: int = logging.NOTSET,
         maxsize: int = 1000,
         use_virtual_time: bool = False,
+        subsystem: str | None = None,
     ):
         """Initialize the log handler.
         
@@ -265,29 +267,36 @@ class LogHandler(logging.Handler):
             use_virtual_time: If True, request Timer injection and use it for
                 log timestamps. This is useful during playback to have log
                 messages use virtual/scaled time. Default: False.
+            subsystem: Subsystem identifier for visualization (e.g., "logging").
         """
         super().__init__(level)
         self.channel = channel
         self.use_virtual_time = use_virtual_time
+        self.subsystem = subsystem
         self._queue: asyncio.Queue[LogEntry | None] = asyncio.Queue(maxsize=maxsize)
         self._closed = False
+        self._attached_logger: logging.Logger | None = None  # Track for cleanup
         
         # Create the node as a NodeSpec to avoid annotation evaluation issues
         self.node = self._create_node_spec()
     
     def _create_node_spec(self) -> NodeSpec:
         """Create the NodeSpec for this handler."""
+        handler = self  # capture self for cleanup
         queue = self._queue
         channel = self.channel
         use_virtual_time = self.use_virtual_time
         
         async def log_capture_node(output: Out[LogEntry]) -> None:
             """Node that publishes captured log records."""
-            while True:
-                entry = await queue.get()
-                if entry is None:
-                    break
-                await output.publish(entry)
+            try:
+                while True:
+                    entry = await queue.get()
+                    if entry is None:
+                        break
+                    await output.publish(entry)
+            finally:
+                handler._cleanup()
         
         async def log_capture_node_with_timer(output: Out[LogEntry], timer: Timer) -> None:
             """Node that publishes captured log records with virtual time."""
@@ -301,6 +310,7 @@ class LogHandler(logging.Handler):
                     await output.publish(entry)
             finally:
                 uninstall_timer_log_factory()
+                handler._cleanup()
         
         # Choose the appropriate node function
         if use_virtual_time:
@@ -321,6 +331,8 @@ class LogHandler(logging.Handler):
             all_channels_param=None,
             timer_param=timer_param,
             daemon=True,  # Don't block shutdown - cancel when main nodes complete
+            name=f"log_capture[{channel}]",
+            subsystem=self.subsystem,
         )
     
     def emit(self, record: logging.LogRecord) -> None:
@@ -347,6 +359,31 @@ class LogHandler(logging.Handler):
         except Exception:
             # Don't let logging errors crash the application
             self.handleError(record)
+    
+    def attach_to(self, logger: logging.Logger | str | None) -> None:
+        """Attach this handler to a logger.
+        
+        Args:
+            logger: Logger to attach to. Can be:
+                - None: Attach to root logger
+                - str: Get logger by name and attach
+                - Logger: Attach to this logger
+        """
+        if logger is None:
+            target = logging.getLogger()
+        elif isinstance(logger, str):
+            target = logging.getLogger(logger)
+        else:
+            target = logger
+        target.addHandler(self)
+        self._attached_logger = target
+    
+    def _cleanup(self) -> None:
+        """Remove handler from logger and close. Called by node on shutdown."""
+        if self._attached_logger is not None:
+            self._attached_logger.removeHandler(self)
+            self._attached_logger = None
+        self.close()
     
     def close(self) -> None:
         """Close the handler and signal the node to stop."""
@@ -585,33 +622,21 @@ def with_log_capture(
         >>> graph = with_log_capture(print_logs=True)(graph)
         >>> await graph.run()
     """
-    from typing import TYPE_CHECKING
-    if TYPE_CHECKING:
-        from .launcher import Graph
-    
-    def transform(g) -> "Graph":
-        handler = LogHandler(channel=channel, level=level)
+    def transform(g: "Graph") -> "Graph":
+        from .runtime import Graph
+        handler = LogHandler(channel=channel, level=level, subsystem="logging")
         
-        # Attach to logger
-        if logger is None:
-            target_logger = logging.getLogger()
-        elif isinstance(logger, str):
-            target_logger = logging.getLogger(logger)
-        else:
-            target_logger = logger
-        target_logger.addHandler(handler)
+        # Attach to logger (handler will auto-cleanup when node shuts down)
+        handler.attach_to(logger)
         
-        # Add capture node
-        g.nodes.append(handler.node)
+        # Collect additional nodes
+        extra_nodes = [handler.node]
         
         # Add printer node if requested
         if print_logs:
-            g.nodes.append(create_log_printer(channel))
+            extra_nodes.append(create_log_printer(channel, subsystem="logging"))
         
-        # Store handler for cleanup
-        g._log_handler = handler
-        
-        return g
+        return Graph(list(g.specs) + extra_nodes, g.timer)
     return transform
 
 
@@ -641,6 +666,10 @@ def log_capture_context(
         >>> with log_capture_context(capture_logs) as log_nodes:
         ...     nodes = [producer, consumer, *log_nodes]
         ...     asyncio.run(run(nodes, log_dir="logs/"))
+        
+    Note:
+        The handler is automatically cleaned up when the node shuts down,
+        so the context manager just provides the node list.
     """
     if not enabled:
         yield []
@@ -651,12 +680,9 @@ def log_capture_context(
         level=level,
         use_virtual_time=use_virtual_time,
     )
-    logging.getLogger().addHandler(handler)
-    try:
-        yield [handler.node]
-    finally:
-        handler.close()
-        logging.getLogger().removeHandler(handler)
+    # Attach to root logger - handler will auto-cleanup when node shuts down
+    handler.attach_to(None)
+    yield [handler.node]
 
 
 def _node_color(name: str) -> str:
@@ -739,6 +765,7 @@ def create_log_printer(
     *,
     node_filter: str | None = None,
     min_level: int = logging.DEBUG,
+    subsystem: str | None = None,
 ) -> NodeSpec:
     """Create a daemon node that prints log entries from a channel.
     
@@ -746,6 +773,7 @@ def create_log_printer(
         channel: Channel name to subscribe to. Default: "logs".
         node_filter: If set, only show logs from this node name.
         min_level: Minimum log level to show. Default: DEBUG (show all).
+        subsystem: Subsystem identifier for visualization (e.g., "logging").
         
     Returns:
         A NodeSpec (daemon) that prints log entries with colored severity.
@@ -774,6 +802,8 @@ def create_log_printer(
         all_channels_param=None,
         timer_param=None,
         daemon=True,
+        name=f"log_printer[{channel}]",
+        subsystem=subsystem,
     )
 
 

@@ -289,6 +289,7 @@ class FastForwardTimer(TimerBase):
             timer_param=None,
             daemon=True,
             name="_timer_driver",
+            subsystem="playback",
         )
 
     async def _wait_for_idle(self, loop: asyncio.AbstractEventLoop) -> None:

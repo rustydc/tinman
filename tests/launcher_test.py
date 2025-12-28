@@ -249,10 +249,7 @@ class TestPlaybackNode:
         )
         
         # Verify playback nodes were added (playback_recorded_output)
-        node_names = [
-            n.name if isinstance(n, NodeSpec) else n.__name__ 
-            for n in graph.nodes
-        ]
+        node_names = [spec.name for spec in graph.specs]
         assert any(name and "playback_recorded_output" in name for name in node_names)
         # Verify timer was set up
         assert graph.timer is not None

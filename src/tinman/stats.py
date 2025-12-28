@@ -264,6 +264,7 @@ def create_stats_node(
     print_on_complete: bool = True,
     output: TextIO = sys.stderr,
     timeline_svg: Path | None = None,
+    subsystem: str | None = None,
 ) -> NodeSpec:
     """Create a node that collects and reports channel statistics.
     
@@ -274,6 +275,7 @@ def create_stats_node(
         print_on_complete: If True, print final stats when node completes.
         output: File to print stats to (default: stderr).
         timeline_svg: If set, save a timeline visualization to this path.
+        subsystem: Subsystem identifier for visualization (e.g., "stats").
     
     Returns:
         A NodeSpec that can be added to a node graph.
@@ -339,6 +341,8 @@ def create_stats_node(
         all_channels_param="channels",
         timer_param="timer",
         daemon=daemon,
+        name="stats",
+        subsystem=subsystem,
     )
 
 
@@ -426,15 +430,17 @@ def with_stats(
     """
     from typing import TYPE_CHECKING, Callable
     if TYPE_CHECKING:
-        from .launcher import Graph
+        from .runtime import Graph
     
     def transform(g: "Graph") -> "Graph":
-        g.nodes.append(create_stats_node(
+        stats_node = create_stats_node(
             daemon=True,
             print_interval=print_interval,
             print_on_complete=print_on_complete,
             output=output,
             timeline_svg=timeline_svg,
-        ))
-        return g
+            subsystem="stats",
+        )
+        from .runtime import Graph
+        return Graph(list(g.specs) + [stats_node], g.timer)
     return transform

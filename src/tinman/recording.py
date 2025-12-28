@@ -15,22 +15,19 @@ Example:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from .oblog import Codec, ObLogWriter
 from .pubsub import In
-from .runtime import NodeSpec, get_node_specs
-
-if TYPE_CHECKING:
-    from .launcher import Graph
+from .runtime import Graph, NodeSpec, get_node_specs
 
 
 def create_recording_node(
     log_dir: Path,
-    nodes: list[Callable[..., Awaitable[None]] | NodeSpec] | None = None,
-    channel_filter: set[str] | None = None
+    nodes: Sequence[Callable[..., Awaitable[None]] | NodeSpec] | None = None,
+    channel_filter: set[str] | None = None,
+    subsystem: str | None = None,
 ) -> NodeSpec:
     """Create a daemon node that records all channels to disk.
 
@@ -39,6 +36,7 @@ def create_recording_node(
         nodes: Optional list of nodes to extract codecs from. If None, no channels
               will be recorded (useful if you want to add nodes later).
         channel_filter: If provided, only record these channels. If None, record all.
+        subsystem: Subsystem identifier for visualization (e.g., "recording").
 
     Returns:
         A NodeSpec (daemon) that can be passed to Graph.of() or run_nodes().
@@ -101,6 +99,7 @@ def create_recording_node(
         all_channels_param="channels",
         daemon=True,
         name="recording_node",
+        subsystem=subsystem,
     )
 
 
@@ -126,6 +125,6 @@ def with_recording(
         >>> graph = with_recording(Path("logs"), channel_filter={"important"})(graph)
     """
     def transform(g: Graph) -> Graph:
-        g.nodes.append(create_recording_node(log_dir, g.nodes, channel_filter))
-        return g
+        recording_node = create_recording_node(log_dir, g.specs, channel_filter, subsystem="recording")
+        return Graph(list(g.specs) + [recording_node], g.timer)
     return transform

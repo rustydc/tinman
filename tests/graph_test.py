@@ -47,23 +47,37 @@ class TestGenerateDot:
     
     def test_user_vs_system_nodes(self):
         """Test that user nodes are in cluster, system nodes outside."""
-        specs = get_node_specs([producer, consumer, logging_node])
-        # Only producer and consumer are user nodes
-        user_names = {"producer", "consumer"}
-        dot = generate_dot(specs, user_node_names=user_names)
+        # Create logging_node with subsystem="logging"
+        logging_spec = NodeSpec(
+            node_fn=logging_node,
+            inputs={},
+            outputs={},
+            all_channels_param="channels",
+            subsystem="logging",
+            name="logging_node",
+        )
+        specs = get_node_specs([producer, consumer]) + [logging_spec]
+        dot = generate_dot(specs)
         
         # Check cluster contains user nodes
         assert "subgraph cluster_user" in dot
         
-        # Logging node should be in system cluster
-        assert "subgraph cluster_system" in dot
+        # Logging node should be in its own subsystem cluster
+        assert "subgraph cluster_logging" in dot
         assert 'n_logging_node [label="logging_node"]' in dot
     
     def test_all_channels_node(self):
         """Test that all_channels nodes get edges from all channels."""
-        specs = get_node_specs([producer, consumer, logging_node])
-        user_names = {"producer", "consumer"}
-        dot = generate_dot(specs, user_node_names=user_names)
+        # Create logging_node with subsystem="logging"
+        logging_spec = NodeSpec(
+            node_fn=logging_node,
+            inputs={},
+            outputs={},
+            all_channels_param="channels",
+            subsystem="logging",
+        )
+        specs = get_node_specs([producer, consumer]) + [logging_spec]
+        dot = generate_dot(specs)
         
         # Logging node should have dashed edge from messages channel
         assert "c_messages -> n_logging_node" in dot
@@ -94,8 +108,9 @@ class TestGenerateDot:
             inputs={},
             outputs={"out": ("data", None)},  # type: ignore
             name="node[1]",
+            # No subsystem = user node
         )
-        dot = generate_dot([spec], user_node_names={"node[1]"})
+        dot = generate_dot([spec])
         
         # Brackets should be replaced with underscores
         assert "n_node_1_" in dot

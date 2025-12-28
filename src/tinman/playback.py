@@ -33,11 +33,8 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from .oblog import Codec, ObLogReader
 from .pubsub import Out
-from .runtime import NodeSpec, get_node_specs
+from .runtime import Graph, NodeSpec
 from .timer import Timer, ScaledTimer, FastForwardTimer
-
-if TYPE_CHECKING:
-    from .launcher import Graph
 
 
 def _make_playback_node(
@@ -92,6 +89,7 @@ def _make_playback_node(
         timer_param="timer",
         daemon=False,
         name=f"playback_{channel_name}",
+        subsystem="playback",
     )
 
 
@@ -148,12 +146,11 @@ async def create_playback_graph(
         ...     end_offset=30.0,
         ... )
     """
-    # Parse nodes to find what channels are needed and what's provided
-    specs = get_node_specs(graph.nodes)
+    # Graph.specs already contains parsed NodeSpecs
     all_inputs: set[str] = set()
     all_outputs: set[str] = set()
 
-    for spec in specs:
+    for spec in graph.specs:
         for _, (channel_name, _) in spec.inputs.items():
             all_inputs.add(channel_name)
         for _, (channel_name, _) in spec.outputs.items():
@@ -197,8 +194,8 @@ async def create_playback_graph(
             node = _make_playback_node(channel, codec, reader, start_ts, end_ts)
             playback_nodes.append(node)
 
-    # Add playback nodes to the graph
-    graph.nodes = playback_nodes + graph.nodes
+    # Create new graph with playback nodes prepended
+    new_specs = playback_nodes + list(graph.specs)
     
     # Create timer based on speed
     effective_start = first_timestamp
@@ -207,13 +204,13 @@ async def create_playback_graph(
     
     if speed == float('inf'):
         timer = FastForwardTimer(start_time=effective_start or 0)
-        graph.timer = timer
         # Add the timer's driver as a daemon node
-        graph.nodes.append(timer.driver_node())
+        new_specs.append(timer.driver_node())
     else:
-        graph.timer = ScaledTimer(speed, start_time=effective_start)
+        timer = ScaledTimer(speed, start_time=effective_start)
 
-    return graph
+    # Create new Graph with updated specs and timer
+    return Graph(new_specs, timer)
 
 
 def with_playback(

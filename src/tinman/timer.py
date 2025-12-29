@@ -12,6 +12,21 @@ Key components:
 - ScaledTimer: Wall clock with optional speed scaling
 - FastForwardTimer: Virtual time with idle-detection driven advancement
 
+Module-level functions (use the graph's timer via contextvar):
+- time_ns(): Get current time in nanoseconds
+- sleep(seconds): Sleep for duration
+- sleep_until(target_ns): Sleep until timestamp
+- periodic(period): Async iterator yielding at intervals
+
+The module-level functions use a contextvar set automatically by the runtime,
+so nodes can access the graph's timer without explicit injection:
+
+    from tinman import timer
+    
+    async def my_node(input: In[str]) -> None:
+        now = timer.time_ns()
+        await timer.sleep(1.0)
+
 The fast-forward mode uses a technique to detect when the asyncio event loop
 is idle (all tasks suspended). When idle, it advances virtual time to the
 next scheduled event. This allows deterministic replay without explicit
@@ -23,13 +38,133 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
-from time import time_ns
+from time import time_ns as _wall_time_ns
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from .runtime import NodeSpec
+
+
+# =============================================================================
+# Current timer context (set by runtime for playback modes)
+# =============================================================================
+
+_current_timer: ContextVar["Timer | None"] = ContextVar("current_timer", default=None)
+
+
+@contextmanager
+def _timer_context(timer: "Timer"):
+    """Context manager to override the current timer.
+    
+    Used by the runtime to install ScaledTimer or FastForwardTimer
+    for playback modes. Not needed for real-time execution.
+    """
+    token = _current_timer.set(timer)
+    try:
+        yield
+    finally:
+        _current_timer.reset(token)
+
+
+# Default real-time timer instance
+_default_timer: "ScaledTimer" = None  # type: ignore  # Initialized after class definition
+
+
+def get_timer() -> "Timer":
+    """Get the current timer.
+    
+    Returns the timer for the current context. If a playback timer
+    has been installed (ScaledTimer with speed != 1.0, or FastForwardTimer),
+    returns that. Otherwise returns the default real-time timer.
+    
+    This always succeeds - there's always a timer available.
+    """
+    timer = _current_timer.get()
+    if timer is None:
+        return _default_timer
+    return timer
+
+
+def time_ns() -> int:
+    """Get current time in nanoseconds.
+    
+    Returns the current time from the active timer. During playback,
+    this returns virtual time; during live execution, wall clock time.
+    
+    This function always works, even outside of a graph execution context.
+    Outside a graph, it returns wall clock time.
+        
+    Example:
+        >>> from tinman import timer
+        >>> 
+        >>> async def my_node(input: In[str]) -> None:
+        ...     now = timer.time_ns()
+        ...     print(f"Current time: {now}")
+    """
+    return get_timer().time_ns()
+
+
+async def sleep(seconds: float) -> None:
+    """Sleep for the specified duration.
+    
+    Uses the active timer, so during fast-forward playback this may
+    return immediately when virtual time advances. Outside of playback,
+    this is equivalent to asyncio.sleep().
+    
+    Args:
+        seconds: Duration to sleep in seconds.
+        
+    Example:
+        >>> from tinman import timer
+        >>> 
+        >>> async def my_node(input: In[str]) -> None:
+        ...     await timer.sleep(1.0)  # Sleep for 1 second (virtual time)
+    """
+    await get_timer().sleep(seconds)
+
+
+async def sleep_until(target_ns: int) -> None:
+    """Sleep until the specified timestamp.
+    
+    No-op if the target time has already passed.
+    
+    Args:
+        target_ns: Target timestamp in nanoseconds.
+        
+    Example:
+        >>> from tinman import timer
+        >>> 
+        >>> async def my_node(input: In[str]) -> None:
+        ...     # Wait until a specific time
+        ...     await timer.sleep_until(target_timestamp)
+    """
+    await get_timer().sleep_until(target_ns)
+
+
+async def periodic(period: float) -> AsyncIterator[int]:
+    """Yield timestamps at regular intervals.
+    
+    Uses sleep_until for precise timing that doesn't drift.
+    
+    Args:
+        period: Interval between yields in seconds.
+        
+    Yields:
+        Current timestamp in nanoseconds after each period.
+        
+    Example:
+        >>> from tinman import timer
+        >>> 
+        >>> async def my_node(output: Out[str]) -> None:
+        ...     async for t in timer.periodic(1.0):
+        ...         await output.publish(f"tick at {t}")
+    """
+    async for t in get_timer().periodic(period):
+        yield t
 
 
 # =============================================================================
@@ -166,12 +301,12 @@ class ScaledTimer(TimerBase):
         if speed <= 0:
             raise ValueError(f"Speed must be positive, got {speed}")
         self._speed = speed
-        self._start_real = time_ns()
+        self._start_real = _wall_time_ns()
         self._start_virtual = start_time if start_time is not None else self._start_real
 
     def time_ns(self) -> int:
         """Get current virtual time based on scaled elapsed real time."""
-        elapsed_real = time_ns() - self._start_real
+        elapsed_real = _wall_time_ns() - self._start_real
         elapsed_virtual = int(elapsed_real * self._speed)
         return self._start_virtual + elapsed_virtual
 
@@ -189,6 +324,10 @@ class ScaledTimer(TimerBase):
             delay_virtual_ns = target_ns - current
             delay_real_s = delay_virtual_ns / self._speed / 1_000_000_000
             await asyncio.sleep(delay_real_s)
+
+
+# Initialize the default timer now that ScaledTimer is defined
+_default_timer = ScaledTimer(speed=1.0)
 
 
 class FastForwardTimer(TimerBase):
@@ -221,7 +360,7 @@ class FastForwardTimer(TimerBase):
 
     def __init__(self, start_time: int = 0):
         self._start_virtual = start_time
-        self._start_real = time_ns()
+        self._start_real = _wall_time_ns()
         self._events: list[_ScheduledEvent] = []
         self._seq: int = 0
 
@@ -231,7 +370,7 @@ class FastForwardTimer(TimerBase):
         Returns the initial virtual time plus wall-clock elapsed time.
         This allows time to flow naturally during task execution.
         """
-        elapsed_real = time_ns() - self._start_real
+        elapsed_real = _wall_time_ns() - self._start_real
         return self._start_virtual + elapsed_real
 
     def driver_node(self) -> "NodeSpec":
@@ -264,7 +403,7 @@ class FastForwardTimer(TimerBase):
                         
                         # Jump virtual time forward by adjusting the base
                         # This makes time_ns() return next_time immediately
-                        current_real = time_ns()
+                        current_real = _wall_time_ns()
                         self._start_virtual = next_time
                         self._start_real = current_real
                         
@@ -286,7 +425,6 @@ class FastForwardTimer(TimerBase):
             inputs={},
             outputs={},
             all_channels_param=None,
-            timer_param=None,
             daemon=True,
             name="_timer_driver",
             subsystem="playback",

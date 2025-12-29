@@ -24,7 +24,7 @@ from typing import Annotated
 
 from tinman import In, Out
 from tinman.codecs import Image, ImageCodec
-from tinman.timer import Timer
+from tinman import timer as timer_module
 
 
 # =============================================================================
@@ -69,11 +69,10 @@ class WebcamSensor:
     async def run(
         self,
         output: Annotated[Out[Image], "camera", ImageCodec()],
-        timer: Timer,
     ) -> None:
         """Capture and publish webcam frames.
 
-        Uses Timer.periodic() for consistent frame timing that works
+        Uses timer_module.periodic() for consistent frame timing that works
         correctly in both real-time and playback modes.
         """
         # Import cv2 here to make it optional
@@ -101,7 +100,7 @@ class WebcamSensor:
 
         try:
             seq = 0
-            start_time = timer.time_ns()
+            start_time = timer_module.time_ns()
             end_time = (
                 start_time + int(self.duration * 1_000_000_000)
                 if self.duration
@@ -111,7 +110,7 @@ class WebcamSensor:
             print(f"📷 Webcam started (device={self.device_id}, fps={self.fps})")
 
             # Use periodic timer for consistent frame rate
-            async for tick_time in timer.periodic(1.0 / self.fps):
+            async for tick_time in timer_module.periodic(1.0 / self.fps):
                 # Check duration limit
                 if end_time and tick_time >= end_time:
                     break

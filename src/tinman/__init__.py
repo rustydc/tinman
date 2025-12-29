@@ -16,7 +16,7 @@ from .timer import Timer as Timer
 from .timer import ScaledTimer as ScaledTimer
 from .timer import FastForwardTimer as FastForwardTimer
 from .timer import create_timer as create_timer
-
+from . import timer as timer  # Module-level timer functions (time_ns, sleep, sleep_until, periodic)
 
 # Recording and playback
 from .recording import create_recording_node as create_recording_node

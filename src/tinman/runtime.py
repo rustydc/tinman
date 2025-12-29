@@ -36,7 +36,7 @@ from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from .oblog import Codec, PickleCodec
 from .pubsub import In, Out
-from .timer import Timer, ScaledTimer
+from .timer import Timer, ScaledTimer, _timer_context
 
 
 # Default timeout for graceful shutdown before force-cancelling
@@ -55,7 +55,6 @@ class NodeSpec:
         inputs: Maps parameter name -> (channel_name, queue_size)
         outputs: Maps parameter name -> (channel_name, codec)
         all_channels_param: Parameter name for dict[str, In] injection (or None)
-        timer_param: Parameter name for Timer injection (or None)
         daemon: If True, node is cancelled when all non-daemon nodes complete.
                 Useful for auxiliary nodes like log capture that should not
                 block shutdown. Daemon nodes are also cancelled on external
@@ -72,7 +71,6 @@ class NodeSpec:
     inputs: dict[str, tuple[str, int]]  # param_name -> (channel_name, queue_size)
     outputs: dict[str, tuple[str, Codec]]  # param_name -> (channel_name, codec)
     all_channels_param: str | None = None  # Parameter name for dict[str, In] injection
-    timer_param: str | None = None  # Parameter name for Timer injection
     daemon: bool = False  # If True, cancelled when non-daemon nodes complete
     name: str | None = None  # Human-readable name (auto-derived if None)
     subsystem: str | None = None  # Subsystem identifier (None = user node)
@@ -110,7 +108,7 @@ class _ChannelRuntime[T]:
 
 def _parse_node_signature(
     node_fn: Callable,
-) -> tuple[dict[str, tuple[str, int]], dict[str, tuple[str, Codec]], str | None, str | None]:
+) -> tuple[dict[str, tuple[str, int]], dict[str, tuple[str, Codec]], str | None]:
     """Parse a node function's signature to extract input/output channels.
 
     This is the core introspection function that understands the channel
@@ -118,17 +116,15 @@ def _parse_node_signature(
     - Annotated[In[T], "channel_name"] for inputs
     - Annotated[Out[T], "channel_name", codec] for outputs
     - dict[str, In] for all-channels injection (e.g., logging nodes)
-    - Timer for timer injection
 
     Args:
         node_fn: The node function or bound method to inspect.
 
     Returns:
-        (inputs, outputs, all_channels_param, timer_param) where:
+        (inputs, outputs, all_channels_param) where:
         - inputs maps param_name -> (channel_name, queue_size)
         - outputs maps param_name -> (channel_name, codec)
         - all_channels_param is the param name for dict[str, In] injection (or None)
-        - timer_param is the param name for Timer injection (or None)
 
     Raises:
         ValueError: If signature is invalid or codecs are missing from outputs.
@@ -139,7 +135,6 @@ def _parse_node_signature(
     inputs: dict[str, tuple[str, int]] = {}
     outputs: dict[str, tuple[str, Codec]] = {}
     all_channels_param: str | None = None
-    timer_param: str | None = None
 
     for param_name, _param in sig.parameters.items():
         if param_name == "self":
@@ -149,16 +144,6 @@ def _parse_node_signature(
             raise ValueError(f"Parameter '{param_name}' in {node_fn.__name__}() has no type hint")
 
         hint = hints[param_name]
-
-        # Check for Timer parameter
-        if hint is Timer or (get_origin(hint) is type and issubclass(get_args(hint)[0] if get_args(hint) else hint, Timer)):
-            if timer_param is not None:
-                raise ValueError(
-                    f"Node {node_fn.__name__}() has multiple Timer parameters: "
-                    f"'{timer_param}' and '{param_name}'"
-                )
-            timer_param = param_name
-            continue
 
         # Check for dict[str, In] (all channels injection)
         if get_origin(hint) is dict:
@@ -180,7 +165,7 @@ def _parse_node_signature(
             raise ValueError(
                 f"Parameter '{param_name}' in {node_fn.__name__}() "
                 f'must be Annotated[In[T], "channel"], '
-                f'Annotated[Out[T], "channel", codec], dict[str, In], or Timer'
+                f'Annotated[Out[T], "channel", codec], or dict[str, In]'
             )
 
         # Parse Annotated[In[T] | Out[T], channel_name, codec?]
@@ -238,7 +223,7 @@ def _parse_node_signature(
         else:
             raise ValueError(f"Parameter '{param_name}' must be In[T] or Out[T], got {base_type}")
 
-    return inputs, outputs, all_channels_param, timer_param
+    return inputs, outputs, all_channels_param
 
 
 def get_node_specs(nodes: Sequence[Callable | NodeSpec]) -> list[NodeSpec]:
@@ -272,9 +257,9 @@ def get_node_specs(nodes: Sequence[Callable | NodeSpec]) -> list[NodeSpec]:
             specs.append(node)
         else:
             # Parse callable
-            inputs, outputs, all_channels_param, timer_param = _parse_node_signature(node)
+            inputs, outputs, all_channels_param = _parse_node_signature(node)
             is_daemon = getattr(node, '_tinman_daemon', False)
-            specs.append(NodeSpec(node, inputs, outputs, all_channels_param, timer_param, is_daemon))
+            specs.append(NodeSpec(node, inputs, outputs, all_channels_param, is_daemon))
     
     # Assign unique names to all specs
     _assign_unique_names(specs)
@@ -344,8 +329,8 @@ def validate_nodes(
             specs.append(node)
         else:
             # It's a callable - parse it
-            inputs, outputs, all_channels_param, timer_param = _parse_node_signature(node)
-            specs.append(NodeSpec(node, inputs, outputs, all_channels_param, timer_param))
+            inputs, outputs, all_channels_param = _parse_node_signature(node)
+            specs.append(NodeSpec(node, inputs, outputs, all_channels_param))
 
     output_channels: dict[str, str] = {}  # channel_name -> node_name
 
@@ -507,11 +492,11 @@ async def _run_graph(
     validate_nodes(specs)
     
     # Build node info dictionary
-    # (name, inputs, outputs, all_channels_param, timer_param, kwargs)
-    node_info: dict[Callable, tuple[str, dict, dict, str | None, str | None, dict[str, Any]]] = {}
+    # (name, inputs, outputs, all_channels_param, kwargs)
+    node_info: dict[Callable, tuple[str, dict, dict, str | None, dict[str, Any]]] = {}
     for spec in specs:
         assert spec.name is not None  # Guaranteed by get_node_specs via _assign_unique_names
-        node_info[spec.node_fn] = (spec.name, spec.inputs, spec.outputs, spec.all_channels_param, spec.timer_param, {})
+        node_info[spec.node_fn] = (spec.name, spec.inputs, spec.outputs, spec.all_channels_param, {})
 
     # Build runtime channels for all node outputs
     runtime_channels: dict[str, _ChannelRuntime] = {}
@@ -526,7 +511,7 @@ async def _run_graph(
 
     # Pre-build kwargs for all nodes to avoid race conditions
     # All subscriptions must be created BEFORE any node starts running
-    for _node_fn, (_name, inputs, outputs, all_channels_param, timer_param, kwargs) in node_info.items():
+    for _node_fn, (_name, inputs, outputs, all_channels_param, kwargs) in node_info.items():
         for param_name, (channel_name, queue_size) in inputs.items():
             # Regular subscription from runtime channel
             out = runtime_channels[channel_name].out
@@ -545,15 +530,12 @@ async def _run_graph(
                 all_channels_dict[channel_name] = sub
             kwargs[all_channels_param] = all_channels_dict
 
-        # Handle Timer injection
-        if timer_param:
-            kwargs[timer_param] = timer
-
     async def run_node_and_close(node_fn: Callable) -> None:
         """Run a node and close its output channels when done."""
-        _node_name, _, outputs, _, _, kwargs = node_info[node_fn]
+        _node_name, _, outputs, _, kwargs = node_info[node_fn]
         try:
-            await node_fn(**kwargs)
+            with _timer_context(timer):
+                await node_fn(**kwargs)
         except asyncio.CancelledError:
             # Re-raise after closing outputs
             raise

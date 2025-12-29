@@ -362,7 +362,6 @@ def playback(
     capture_logs: bool = True,
     log_level: str = "INFO",
     log_channel: str = "logs",
-    use_virtual_time: bool = True,
     stats: bool = False,
     timeline: Path | None = None,
     graph: Path | None = None,
@@ -397,10 +396,6 @@ def playback(
         One of: DEBUG, INFO, WARNING, ERROR, CRITICAL. Default: INFO.
     log_channel
         Channel name for captured logs. Default: "logs".
-    use_virtual_time
-        Use virtual/scaled time for Python logging timestamps. When enabled,
-        log messages will have timestamps matching the playback time rather
-        than wall clock time. Default: True.
     stats
         Print channel statistics (message counts and Hz) on exit.
     timeline
@@ -483,7 +478,6 @@ def playback(
     g = with_playback(
         from_,
         speed=speed,
-        use_virtual_time_logs=use_virtual_time,
         start_offset=start_offset,
         end_offset=end_offset,
     )(g)

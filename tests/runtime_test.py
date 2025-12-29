@@ -162,127 +162,52 @@ class TestValidateNodes:
         # Should not raise - logger node doesn't need explicit inputs
         validate_nodes([producer, logger])
 
-    def test_detects_timer_param(self):
-        """Test that get_node_specs detects Timer parameters."""
-        from tinman import Timer
-        
-        async def timed_node(timer: Timer) -> None:
-            pass
-        
-        specs = get_node_specs([timed_node])
-        assert len(specs) == 1
-        assert specs[0].timer_param == "timer"
 
-    def test_rejects_multiple_timer_params(self):
-        """Test that multiple Timer parameters raise an error."""
-        from tinman import Timer
-        
-        async def bad_node(timer1: Timer, timer2: Timer) -> None:
-            pass
-        
-        with pytest.raises(ValueError, match="multiple Timer"):
-            get_node_specs([bad_node])
-
-
-class TestTimerInjection:
-    """Tests for Timer parameter injection in run_nodes."""
+class TestTimerContextInNodes:
+    """Tests for timer context being set when running nodes."""
     
     @pytest.mark.asyncio
-    async def test_timer_injected_into_node(self):
-        """Test that Timer is injected into nodes that request it."""
-        from tinman import Timer
-        from tinman.runtime import run_nodes
-        
-        received_timer = None
-        
-        async def timed_producer(
-            timer: Timer,
-            out: Annotated[Out[str], "data", StringCodec()]
-        ) -> None:
-            nonlocal received_timer
-            received_timer = timer
-            await out.publish("hello")
-        
-        consumer, results = make_consumer_node("data", 1)
-        await run_nodes([timed_producer, consumer])
-        
-        assert received_timer is not None
-        assert isinstance(received_timer, Timer)
-    
-    @pytest.mark.asyncio
-    async def test_custom_timer_injected(self):
-        """Test that a custom Timer can be provided to run_nodes."""
-        from tinman import Timer, FastForwardTimer
-        from tinman.runtime import run_nodes
-        
-        custom_timer = FastForwardTimer(start_time=1000)
-        received_timer = None
-        
-        async def timed_producer(
-            timer: Timer,
-            out: Annotated[Out[str], "data", StringCodec()]
-        ) -> None:
-            nonlocal received_timer
-            received_timer = timer
-            await out.publish("hello")
-        
-        consumer, results = make_consumer_node("data", 1)
-        # Include timer driver node when using FastForwardTimer
-        await run_nodes([custom_timer.driver_node(), timed_producer, consumer], timer=custom_timer)
-        
-        assert received_timer is custom_timer
-    
-    @pytest.mark.asyncio
-    async def test_timer_time_ns_works(self):
-        """Test that the injected timer's time_ns works."""
-        from tinman import Timer
+    async def test_module_level_timer_works_in_node(self):
+        """Test that tinman.timer module functions work inside nodes."""
+        from tinman import timer as timer_module
         from tinman.runtime import run_nodes
         
         recorded_time = None
         
-        async def timed_producer(
-            timer: Timer,
-            out: Annotated[Out[str], "data", StringCodec()]
-        ) -> None:
+        async def producer(out: Annotated[Out[str], "data", StringCodec()]) -> None:
             nonlocal recorded_time
-            recorded_time = timer.time_ns()
+            # Use module-level function instead of injected timer
+            recorded_time = timer_module.time_ns()
             await out.publish("hello")
         
         consumer, _ = make_consumer_node("data", 1)
-        await run_nodes([timed_producer, consumer])
+        await run_nodes([producer, consumer], install_signal_handlers=False)
         
         assert recorded_time is not None
         assert recorded_time > 0
-    
+
     @pytest.mark.asyncio
-    async def test_timer_sleep_works(self):
-        """Test that the injected timer's sleep works with event-driven clock."""
-        from tinman import Timer, FastForwardTimer
+    async def test_module_level_timer_sleep_works(self):
+        """Test that tinman.timer.sleep works inside nodes with FastForwardTimer."""
+        from tinman import timer as timer_module, FastForwardTimer
         from tinman.runtime import run_nodes
-        import asyncio
         
         timer = FastForwardTimer(start_time=0)
         sleep_completed = False
         time_after_sleep = None
         
-        async def timed_producer(
-            timer: Timer,
-            out: Annotated[Out[str], "data", StringCodec()]
-        ) -> None:
+        async def producer(out: Annotated[Out[str], "data", StringCodec()]) -> None:
             nonlocal sleep_completed, time_after_sleep
-            # Sleep should schedule an event and wait
-            await timer.sleep(1.0)
+            await timer_module.sleep(1.0)
             sleep_completed = True
-            time_after_sleep = timer.time_ns()
+            time_after_sleep = timer_module.time_ns()
             await out.publish("hello")
         
         consumer, _ = make_consumer_node("data", 1)
-        # Include timer driver node when using FastForwardTimer
-        await run_nodes([timer.driver_node(), timed_producer, consumer], timer=timer)
+        await run_nodes([timer.driver_node(), producer, consumer], timer=timer, install_signal_handlers=False)
         
         assert sleep_completed
-        # After sleep(1.0), clock should have advanced to 1 second (with tolerance)
-        assert abs(time_after_sleep - 1_000_000_000) < 10_000_000  # Within 10ms
+        assert abs(time_after_sleep - 1_000_000_000) < 10_000_000
 
 
 class TestDaemonNodes:

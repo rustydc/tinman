@@ -18,13 +18,12 @@ Usage:
     
     # Option 3: CLI integration (automatic root logger)
     tinman run myapp:nodes --log-dir logs/ --capture-logs
-    
-    # Option 4: Virtual time integration (for playback)
-    install_timer_log_factory(timer)
-    # Now all log records use timer.time_ns() for timestamps
 
 The log records are published as LogEntry dataclasses which can be
 serialized efficiently without pickle.
+
+Log records automatically use virtual time from `tinman.timer` when
+running under a Graph (the runtime sets up the timer context).
 """
 
 from __future__ import annotations
@@ -41,7 +40,6 @@ from typing import TYPE_CHECKING, Annotated, Callable
 from .oblog import Codec
 from .pubsub import Out
 from .runtime import NodeSpec
-from .timer import Timer
 
 
 # =============================================================================
@@ -258,9 +256,9 @@ class LogHandler(logging.Handler):
     This handler captures log records and puts them in an asyncio queue.
     The associated node reads from the queue and publishes LogEntry objects.
     
-    When `use_virtual_time=True`, the node requests Timer injection and
-    installs the timer log factory, so all Python log records use the
-    injected timer's time (useful for playback with virtual time).
+    The node automatically installs the timer log factory so that Python log
+    records use virtual time when running under a Graph with a custom timer
+    (e.g., during playback).
     
     Example:
         >>> handler = LogHandler(channel="logs", level=logging.INFO)
@@ -268,16 +266,9 @@ class LogHandler(logging.Handler):
         >>> 
         >>> # Include in your node graph
         >>> await run([my_producer, my_consumer, handler.node])
-        >>> 
-        >>> # With virtual time during playback
-        >>> handler = LogHandler(channel="logs", use_virtual_time=True)
-        >>> logging.getLogger().addHandler(handler)
-        >>> await playback([my_consumer, handler.node], Path("logs"))
     
     Attributes:
-        channel: Name of the output channel (default: "logs")
-        node: The NodeSpec to include in your graph
-        use_virtual_time: Whether to use injected Timer for log timestamps
+        channel: Output channel name for log entries
     """
     
     def __init__(
@@ -285,7 +276,6 @@ class LogHandler(logging.Handler):
         channel: str = "logs",
         level: int = logging.NOTSET,
         maxsize: int = 1000,
-        use_virtual_time: bool = False,
         subsystem: str | None = None,
     ):
         """Initialize the log handler.
@@ -294,14 +284,10 @@ class LogHandler(logging.Handler):
             channel: Output channel name for log entries.
             level: Minimum log level to capture (default: NOTSET = all levels).
             maxsize: Maximum queue size before blocking (default: 1000).
-            use_virtual_time: If True, request Timer injection and use it for
-                log timestamps. This is useful during playback to have log
-                messages use virtual/scaled time. Default: False.
             subsystem: Subsystem identifier for visualization (e.g., "logging").
         """
         super().__init__(level)
         self.channel = channel
-        self.use_virtual_time = use_virtual_time
         self.subsystem = subsystem
         self._queue: asyncio.Queue[LogEntry | None] = asyncio.Queue(maxsize=maxsize)
         self._closed = False
@@ -315,23 +301,14 @@ class LogHandler(logging.Handler):
         handler = self  # capture self for cleanup
         queue = self._queue
         channel = self.channel
-        use_virtual_time = self.use_virtual_time
         
         async def log_capture_node(output: Out[LogEntry]) -> None:
-            """Node that publishes captured log records."""
-            try:
-                while True:
-                    entry = await queue.get()
-                    if entry is None:
-                        break
-                    await output.publish(entry)
-            finally:
-                handler._cleanup()
-        
-        async def log_capture_node_with_timer(output: Out[LogEntry], timer: Timer) -> None:
-            """Node that publishes captured log records with virtual time."""
+            """Node that publishes captured log records.
+            
+            Uses virtual time via tinman.timer context (set by runtime).
+            """
             # Install timer log factory for virtual timestamps
-            install_timer_log_factory(timer)
+            install_timer_log_factory()
             try:
                 while True:
                     entry = await queue.get()
@@ -342,24 +319,15 @@ class LogHandler(logging.Handler):
                 uninstall_timer_log_factory()
                 handler._cleanup()
         
-        # Choose the appropriate node function
-        if use_virtual_time:
-            node_fn = log_capture_node_with_timer
-            timer_param = "timer"
-        else:
-            node_fn = log_capture_node
-            timer_param = None
-        
         # Set a nice name for debugging
-        node_fn.__name__ = f"log_capture[{channel}]"
-        node_fn.__qualname__ = node_fn.__name__
+        log_capture_node.__name__ = f"log_capture[{channel}]"
+        log_capture_node.__qualname__ = log_capture_node.__name__
         
         return NodeSpec(
-            node_fn=node_fn,
+            node_fn=log_capture_node,
             inputs={},
             outputs={"output": (channel, LogEntryCodec())},
             all_channels_param=None,
-            timer_param=timer_param,
             daemon=True,  # Don't block shutdown - cancel when main nodes complete
             name=f"log_capture[{channel}]",
             subsystem=self.subsystem,
@@ -478,15 +446,15 @@ def create_log_capture_node(
 # Store the original factory so we can restore it
 _original_log_record_factory: Callable[..., logging.LogRecord] | None = None
 
-# Global timer reference for the factory
-_current_timer: Timer | None = None
-
 
 class TimerLogRecord(logging.LogRecord):
-    """LogRecord that uses a Timer for timestamps instead of time.time().
+    """LogRecord that uses tinman.timer for timestamps instead of time.time().
     
     This allows log records to use virtual time during playback, ensuring
     that logged timestamps match the simulation time rather than wall clock.
+    
+    Always uses tinman.timer.time_ns() which returns the appropriate time
+    based on the current timer context (real time or virtual playback time).
     """
     
     def __init__(
@@ -501,25 +469,22 @@ class TimerLogRecord(logging.LogRecord):
         func: str | None = None,
         sinfo: str | None = None,
     ):
-        # Get time from timer before calling super().__init__
+        # Get time from tinman.timer before calling super().__init__
         # which would set self.created from time.time()
-        if _current_timer is not None:
-            timer_time_ns = _current_timer.time_ns()
-            timer_time = timer_time_ns / 1_000_000_000
-        else:
-            timer_time = None
+        from . import timer as timer_module
+        timer_time_ns = timer_module.time_ns()
+        timer_time = timer_time_ns / 1_000_000_000
         
         super().__init__(
             name, level, pathname, lineno, msg, args, exc_info, func, sinfo
         )
         
-        # Override the timestamp if we have a timer
-        if timer_time is not None:
-            self.created = timer_time
-            self.msecs = (timer_time - int(timer_time)) * 1000
-            # logging._startTime is the time when the logging module was loaded
-            start_time: float = getattr(logging, "_startTime", self.created)
-            self.relativeCreated = (timer_time - start_time) * 1000
+        # Override the timestamp with virtual time
+        self.created = timer_time
+        self.msecs = (timer_time - int(timer_time)) * 1000
+        # logging._startTime is the time when the logging module was loaded
+        start_time: float = getattr(logging, "_startTime", self.created)
+        self.relativeCreated = (timer_time - start_time) * 1000
 
 
 def _timer_log_record_factory(
@@ -537,37 +502,33 @@ def _timer_log_record_factory(
     return TimerLogRecord(name, level, pathname, lineno, msg, args, exc_info, func, sinfo)
 
 
-def install_timer_log_factory(timer: Timer) -> None:
-    """Install a log record factory that uses the given Timer for timestamps.
+def install_timer_log_factory() -> None:
+    """Install a log record factory that uses tinman.timer for timestamps.
     
-    After calling this, all new LogRecord instances will use `timer.time_ns()`
-    for their `created` timestamp instead of `time.time()`.
+    After calling this, all new LogRecord instances will use `tinman.timer.time_ns()`
+    for their `created` timestamp instead of `time.time()`. The timer module
+    automatically uses the correct timer based on the current context (real time
+    for live execution, virtual time during playback).
     
     This is useful during playback to ensure log timestamps match virtual time.
-    
-    Args:
-        timer: The Timer instance to use for timestamps.
         
     Example:
-        >>> from tinman import FastForwardTimer
         >>> from tinman.logging import install_timer_log_factory
         >>> 
-        >>> timer = FastForwardTimer(start_time=1_000_000_000)
-        >>> install_timer_log_factory(timer)
+        >>> install_timer_log_factory()
         >>> 
-        >>> # Now logging uses virtual time
+        >>> # Now logging uses virtual time when running under a Graph
         >>> logging.info("This message has virtual timestamp")
         
     Note:
         Call `uninstall_timer_log_factory()` to restore normal behavior.
-        Or use `timer_log_context(timer)` as a context manager.
+        Or use `timer_log_context()` as a context manager.
     """
-    global _original_log_record_factory, _current_timer
+    global _original_log_record_factory
     
     if _original_log_record_factory is None:
         _original_log_record_factory = logging.getLogRecordFactory()
     
-    _current_timer = timer
     logging.setLogRecordFactory(_timer_log_record_factory)
 
 
@@ -576,48 +537,33 @@ def uninstall_timer_log_factory() -> None:
     
     Call this after playback is complete to restore normal timestamp behavior.
     """
-    global _original_log_record_factory, _current_timer
+    global _original_log_record_factory
     
     if _original_log_record_factory is not None:
         logging.setLogRecordFactory(_original_log_record_factory)
         _original_log_record_factory = None
-    
-    _current_timer = None
 
 
 @contextmanager
-def timer_log_context(timer: Timer):
+def timer_log_context():
     """Context manager that temporarily installs a timer-aware log factory.
     
     Use this to ensure log records use virtual time within a specific scope,
     automatically restoring the original factory on exit.
-    
-    Args:
-        timer: The Timer instance to use for timestamps.
         
     Yields:
         None
         
     Example:
-        >>> with timer_log_context(timer):
-        ...     logging.info("Uses virtual time")
+        >>> with timer_log_context():
+        ...     logging.info("Uses virtual time based on current timer context")
         >>> logging.info("Uses wall clock time again")
     """
-    install_timer_log_factory(timer)
+    install_timer_log_factory()
     try:
         yield
     finally:
         uninstall_timer_log_factory()
-
-
-def get_current_timer() -> Timer | None:
-    """Get the currently installed timer, if any.
-    
-    Returns:
-        The Timer passed to install_timer_log_factory(), or None if
-        no timer is installed.
-    """
-    return _current_timer
 
 
 # =============================================================================
@@ -695,19 +641,19 @@ def log_capture_context(
     enabled: bool = True,
     channel: str = "logs",
     level: int = logging.INFO,
-    use_virtual_time: bool = False,
 ):
     """Context manager for capturing Python logs to a tinman channel.
     
     Sets up a LogHandler on the root logger and yields a list containing
     the handler's node. If disabled, yields an empty list.
     
+    Note: Log timestamps use virtual time when running under a Graph (the
+    runtime sets up the timer context automatically).
+    
     Args:
         enabled: If False, yields empty list and does nothing. Default: True.
         channel: Channel name for log output. Default: "logs".
         level: Minimum log level to capture. Default: logging.INFO.
-        use_virtual_time: If True, the node will request Timer injection
-            and use virtual time for log timestamps. Default: False.
             
     Yields:
         List containing the handler's node, or empty list if disabled.
@@ -728,7 +674,6 @@ def log_capture_context(
     handler = LogHandler(
         channel=channel,
         level=level,
-        use_virtual_time=use_virtual_time,
     )
     # Attach to root logger - handler will auto-cleanup when node shuts down
     handler.attach_to(None)
@@ -833,8 +778,9 @@ def create_log_printer(
         >>> nodes = [producer, consumer, log_handler.node, create_log_printer()]
         >>> await run(nodes)
     """
-    from .pubsub import In
     from rich.console import Console
+
+    from .pubsub import In
     
     console = Console()
     
@@ -850,7 +796,6 @@ def create_log_printer(
         inputs={"logs": (channel, 100)},  # Larger queue to avoid blocking
         outputs={},
         all_channels_param=None,
-        timer_param=None,
         daemon=True,
         name=f"log_printer[{channel}]",
         subsystem=subsystem,

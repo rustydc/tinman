@@ -377,7 +377,7 @@ class TestConvenienceFunctions:
     @pytest.mark.asyncio
     async def test_playback_fast_forward_with_timer(self, tmp_path):
         """Test fast-forward playback with Timer coordination."""
-        from tinman.timer import Timer
+        from tinman import timer as timer_module
 
         # Record data
         messages = ["msg1", "msg2", "msg3"]
@@ -385,15 +385,14 @@ class TestConvenienceFunctions:
         recorder = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, recorder])
 
-        # Playback with a node that uses Timer
+        # Playback with a node that uses the timer module
         events: list[str] = []
 
         async def timed_consumer(
             inp: Annotated[In[str], "data_output"],
-            timer: Timer,
         ) -> None:
             async for msg in inp:
-                events.append(f"msg:{msg}@{timer.time_ns()}")
+                events.append(f"msg:{msg}@{timer_module.time_ns()}")
 
         # Fast-forward playback
         graph = await create_playback_graph(
@@ -407,8 +406,8 @@ class TestConvenienceFunctions:
 
     @pytest.mark.asyncio
     async def test_playback_fast_forward_timer_sleep(self, tmp_path):
-        """Test that Timer.sleep() works correctly during fast-forward playback."""
-        from tinman.timer import Timer
+        """Test that tinman.timer.sleep() works correctly during fast-forward playback."""
+        from tinman import timer as timer_module
 
         # Record data - just ONE message to simplify
         messages = ["a"]
@@ -422,13 +421,12 @@ class TestConvenienceFunctions:
 
         async def sleeping_consumer(
             inp: Annotated[In[str], "input_output"],
-            timer: Timer,
         ) -> None:
             nonlocal sleep_completed
             async for msg in inp:
                 processed.append(msg)
                 # Sleep for 100ms (virtual time)
-                await timer.sleep(0.1)
+                await timer_module.sleep(0.1)
                 sleep_completed = True
 
         # Fast-forward should complete quickly despite sleep calls

@@ -29,12 +29,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
 from .oblog import Codec, ObLogReader
 from .pubsub import Out
 from .runtime import Graph, NodeSpec
-from .timer import Timer, ScaledTimer, FastForwardTimer
+from .timer import FastForwardTimer, ScaledTimer
 
 
 def _make_playback_node(
@@ -60,9 +60,10 @@ def _make_playback_node(
     Returns:
         NodeSpec for the playback producer node.
     """
+    from . import timer as timer_module
+    
     async def playback_producer(
         out: Annotated[Out, channel_name, codec],
-        timer: Timer,
     ) -> None:
         """Replay recorded messages with proper timing."""
         async for timestamp, item in reader:
@@ -75,7 +76,7 @@ def _make_playback_node(
                 continue
             
             # Wait until the message's timestamp
-            await timer.sleep_until(timestamp)
+            await timer_module.sleep_until(timestamp)
             
             # Publish the message with its original recorded timestamp
             await out.publish(item, timestamp_ns=timestamp)
@@ -86,7 +87,6 @@ def _make_playback_node(
         inputs={},
         outputs={"out": (channel_name, codec)},
         all_channels_param=None,
-        timer_param="timer",
         daemon=False,
         name=f"playback_{channel_name}",
         subsystem="playback",
@@ -216,7 +216,6 @@ async def create_playback_graph(
 def with_playback(
     playback_dir: Path,
     speed: float = float('inf'),
-    use_virtual_time_logs: bool = False,
     start_offset: float | None = None,
     end_offset: float | None = None,
 ) -> Callable[["Graph"], "Graph"]:
@@ -238,7 +237,6 @@ def with_playback(
                - float('inf') (default): Fast-forward (deterministic, ASAP)
                - 1.0: Realtime (respects original timestamps)
                - 2.0: Double speed
-        use_virtual_time_logs: If True, Python log records use playback time.
         start_offset: Start playback at this offset (in seconds) from the 
                       beginning of the log. None means start from beginning.
         end_offset: End playback at this offset (in seconds) from the beginning
@@ -264,11 +262,6 @@ def with_playback(
                 start_offset=start_offset, end_offset=end_offset,
             )
         )
-        
-        # Handle virtual time logs
-        if use_virtual_time_logs and configured.timer is not None:
-            from .logging import install_timer_log_factory
-            install_timer_log_factory(configured.timer)
         
         return configured
     

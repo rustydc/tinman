@@ -38,7 +38,9 @@ from typing import Annotated
 
 import numpy as np
 
-from tinman import In, Timer
+from tinman import In
+from tinman import timer as timer_module
+from tinman.timer import Timer
 
 # Handle imports whether run as script or as module
 if __name__ == "__main__":
@@ -275,7 +277,6 @@ class PointCloudViewer3D:
     async def view(
         self,
         pcl: Annotated[In[PointCloud], "pointclouds"],
-        timer: Timer,
     ):
         """Tinman node that receives point clouds.
         
@@ -284,7 +285,7 @@ class PointCloudViewer3D:
         """
         async for cloud in pcl:
             # Update current time from the timer
-            self._current_time_ns = timer.time_ns()
+            self._current_time_ns = timer_module.time_ns()
             
             # Wrap in TimestampedCloud with current time
             ts_cloud = TimestampedCloud(cloud=cloud, receive_time_ns=self._current_time_ns)

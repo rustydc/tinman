@@ -23,7 +23,7 @@ from typing import Annotated
 
 from tinman import In, Out
 from tinman.oblog import Codec
-from tinman.timer import Timer
+from tinman import timer as timer_module
 
 
 # =============================================================================
@@ -141,7 +141,6 @@ class UdpSensor:
     async def run(
         self,
         output: Annotated[Out[UdpPacket], "udp", UdpPacketCodec()],
-        timer: Timer,
     ) -> None:
         """Capture and publish UDP packets.
         
@@ -157,7 +156,7 @@ class UdpSensor:
         
         try:
             seq = 0
-            start_time = timer.time_ns()
+            start_time = timer_module.time_ns()
             end_time = (
                 start_time + int(self.duration * 1_000_000_000)
                 if self.duration
@@ -169,7 +168,7 @@ class UdpSensor:
             
             while True:
                 # Check duration limit
-                current_time = timer.time_ns()
+                current_time = timer_module.time_ns()
                 if end_time and current_time >= end_time:
                     break
                 
@@ -209,7 +208,7 @@ class UdpSensor:
 
 
 async def packet_stats(
-    input: Annotated[In[UdpPacket], "udp"], timer: Timer
+    input: Annotated[In[UdpPacket], "udp"],
 ) -> None:
     """Print UDP packet statistics."""
     print("📊 Stats collector started")
@@ -221,8 +220,8 @@ async def packet_stats(
     
     async for packet in input:
         if first_time is None:
-            first_time = timer.time_ns()
-        last_time = timer.time_ns()
+            first_time = timer_module.time_ns()
+        last_time = timer_module.time_ns()
         
         packet_count += 1
         total_bytes += len(packet.data)

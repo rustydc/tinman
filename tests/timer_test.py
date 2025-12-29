@@ -5,13 +5,15 @@ from time import time_ns
 
 import pytest
 
+from tinman import timer as timer_module
 from tinman.timer import (
     FastForwardTimer,
     ScaledTimer,
     Timer,
+    _timer_context,
     create_timer,
+    get_timer,
 )
-
 
 # =============================================================================
 # ScaledTimer Tests
@@ -98,11 +100,11 @@ class TestFastForwardTimer:
         timer = FastForwardTimer(start_time=0)
         driver_spec = timer.driver_node()
         driver_task = asyncio.create_task(driver_spec.node_fn())
-        
+
         try:
             # In the event-driven model, sleep() schedules and waits
             await timer.sleep(1.0)  # 1 second = 1_000_000_000 ns
-            
+
             # After sleep completes, clock should have advanced to at least the target
             # (and possibly a bit more due to wall-clock advancement)
             time_after = timer.time_ns()
@@ -134,7 +136,7 @@ class TestFastForwardTimer:
         timer = FastForwardTimer(start_time=100)
         driver_spec = timer.driver_node()
         driver_task = asyncio.create_task(driver_spec.node_fn())
-        
+
         try:
             await timer.sleep_until(500)
             time_after = timer.time_ns()
@@ -169,14 +171,16 @@ class TestPeriodic:
         driver_task = asyncio.create_task(driver_spec.node_fn())
         try:
             timestamps: list[int] = []
+
             async def collector() -> None:
                 async for t in timer.periodic(1.0):
                     timestamps.append(t)
                     if len(timestamps) >= 3:
                         break
+
             await collector()
             # Check that timestamps are approximately correct (allow for wall-clock advancement)
-            assert all(abs(timestamps[i] - (i+1) * 1_000_000_000) < 10_000_000 for i in range(3))
+            assert all(abs(timestamps[i] - (i + 1) * 1_000_000_000) < 10_000_000 for i in range(3))
             assert timer.time_ns() >= 3_000_000_000
             assert timer.time_ns() < 3_010_000_000
         finally:
@@ -241,6 +245,7 @@ class TestTimerIntegration:
         driver_task = asyncio.create_task(driver_spec.node_fn())
         try:
             events: list[int] = []
+
             async def periodic_task() -> None:
                 count = 0
                 async for t in timer.periodic(0.1):
@@ -248,6 +253,7 @@ class TestTimerIntegration:
                     count += 1
                     if count >= 5:
                         break
+
             await periodic_task()
             # Check that timestamps are in order and approximately correct
             assert len(events) == 5
@@ -269,6 +275,7 @@ class TestTimerIntegration:
         driver_task = asyncio.create_task(driver_spec.node_fn())
         try:
             events: list[tuple[str, int]] = []
+
             async def fast_ticker() -> None:
                 count = 0
                 async for _t in timer.periodic(0.1):
@@ -276,6 +283,7 @@ class TestTimerIntegration:
                     count += 1
                     if count >= 4:
                         break
+
             async def slow_ticker() -> None:
                 count = 0
                 async for _t in timer.periodic(0.25):
@@ -283,6 +291,7 @@ class TestTimerIntegration:
                     count += 1
                     if count >= 2:
                         break
+
             await asyncio.gather(fast_ticker(), slow_ticker())
             assert len(events) == 6
             # Check final time is approximately 500ms
@@ -306,3 +315,48 @@ class TestTimerIntegration:
                 await driver_task
             except asyncio.CancelledError:
                 pass
+
+
+# =============================================================================
+# Module-level timer functions (contextvar-based)
+# =============================================================================
+
+
+class TestModuleLevelTimerFunctions:
+    """Tests for the module-level timer functions using contextvar."""
+
+    def test_default_timer_is_wall_clock(self) -> None:
+        """Default timer returns wall clock time."""
+        now = timer_module.time_ns()
+        wall = time_ns()
+        assert abs(now - wall) < 100_000_000  # Within 100ms
+
+    def test_context_overrides_timer(self) -> None:
+        """Timer context overrides the default timer."""
+        t = ScaledTimer(start_time=1_000_000_000)
+        with _timer_context(t):
+            assert get_timer() is t
+            # Should use the custom start time
+            result = timer_module.time_ns()
+            assert abs(result - 1_000_000_000) < 10_000_000
+
+    def test_context_restores_default(self) -> None:
+        """Timer context restores default after exit."""
+        default = get_timer()
+        t = ScaledTimer(start_time=5_000_000_000)
+
+        with _timer_context(t):
+            assert get_timer() is t
+
+        assert get_timer() is default
+
+    def test_nested_contexts(self) -> None:
+        """Nested timer contexts work correctly."""
+        t1 = ScaledTimer(start_time=1_000_000_000)
+        t2 = ScaledTimer(start_time=2_000_000_000)
+
+        with _timer_context(t1):
+            assert get_timer() is t1
+            with _timer_context(t2):
+                assert get_timer() is t2
+            assert get_timer() is t1

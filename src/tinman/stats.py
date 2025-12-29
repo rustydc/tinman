@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TextIO
 
 from rich.console import Console, Group
 from rich.panel import Panel
@@ -34,7 +34,6 @@ from rich.text import Text
 
 from .pubsub import In
 from .runtime import NodeSpec
-from .timer import Timer
 
 
 @dataclass
@@ -296,9 +295,11 @@ def create_stats_node(
         >>> # With timeline visualization
         >>> stats = create_stats_node(timeline_svg=Path("timeline.svg"))
     """
+    from . import timer as timer_module
+    
     collector = StatsCollector()
     
-    async def stats_node(channels: dict[str, In], timer: Timer) -> None:
+    async def stats_node(channels: dict[str, In]) -> None:
         """Collect statistics from all channels."""
         
         async def collect_channel(name: str, channel: In) -> None:
@@ -311,8 +312,8 @@ def create_stats_node(
             if print_interval is None:
                 return
             while True:
-                await timer.sleep(print_interval)
-                print(f"\n--- Stats at {timer.time_ns() / 1e9:.3f}s ---", file=output)
+                await timer_module.sleep(print_interval)
+                print(f"\n--- Stats at {timer_module.time_ns() / 1e9:.3f}s ---", file=output)
                 collector.print_stats(file=output)
         
         try:
@@ -339,7 +340,6 @@ def create_stats_node(
         inputs={},
         outputs={},
         all_channels_param="channels",
-        timer_param="timer",
         daemon=daemon,
         name="stats",
         subsystem=subsystem,

@@ -177,7 +177,6 @@ class TestCreateStatsNode:
         
         assert isinstance(node, NodeSpec)
         assert node.all_channels_param == "channels"
-        assert node.timer_param == "timer"
         assert node.daemon is True
 
     def test_daemon_false(self):

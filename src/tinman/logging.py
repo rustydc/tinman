@@ -33,13 +33,43 @@ import asyncio
 import logging
 import struct
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Callable
 
 from .oblog import Codec
 from .pubsub import Out
-from .runtime import NodeSpec, get_current_node_name
+from .runtime import NodeSpec
 from .timer import Timer
+
+
+# =============================================================================
+# Node name tracking (used for log context)
+# =============================================================================
+
+_current_node_name: ContextVar[str | None] = ContextVar("current_node_name", default=None)
+
+
+def get_current_node_name() -> str | None:
+    """Get the name of the currently executing node.
+    
+    Returns the node name when called from within a running node,
+    or None if called outside of node execution.
+    
+    This is set automatically when using `with_log_capture()` on a graph.
+    """
+    return _current_node_name.get()
+
+
+@contextmanager
+def _node_name_context(name: str):
+    """Context manager to set the current node name."""
+    token = _current_node_name.set(name)
+    try:
+        yield
+    finally:
+        _current_node_name.reset(token)
 
 if TYPE_CHECKING:
     from .runtime import Graph
@@ -621,22 +651,42 @@ def with_log_capture(
         >>> graph = Graph.of(producer, consumer)
         >>> graph = with_log_capture(print_logs=True)(graph)
         >>> await graph.run()
+        >>> from tinman.logging import with_log_capture
+        >>> 
+        >>> graph = Graph.of(producer, consumer)
+        >>> graph = with_log_capture(print_logs=True)(graph)
+        >>> await graph.run()
     """
     def transform(g: "Graph") -> "Graph":
+        from dataclasses import replace
         from .runtime import Graph
         handler = LogHandler(channel=channel, level=level, subsystem="logging")
         
         # Attach to logger (handler will auto-cleanup when node shuts down)
         handler.attach_to(logger)
         
-        # Collect additional nodes
+        # Wrap all node functions to set current node name
+        def wrap_spec(spec: NodeSpec) -> NodeSpec:
+            original_fn = spec.node_fn
+            node_name = spec.name or original_fn.__name__
+            
+            @wraps(original_fn)
+            async def wrapped(**kwargs):
+                with _node_name_context(node_name):
+                    return await original_fn(**kwargs)
+            
+            return replace(spec, node_fn=wrapped)
+        
+        wrapped_specs = [wrap_spec(s) for s in g.specs]
+        
+        # Collect additional nodes (these don't need wrapping - they're logging nodes)
         extra_nodes = [handler.node]
         
         # Add printer node if requested
         if print_logs:
             extra_nodes.append(create_log_printer(channel, subsystem="logging"))
         
-        return Graph(list(g.specs) + extra_nodes, g.timer)
+        return Graph(wrapped_specs + extra_nodes, g.timer)
     return transform
 
 

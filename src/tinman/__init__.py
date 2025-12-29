@@ -10,7 +10,6 @@ from .pubsub import Stamped as Stamped
 from .runtime import NodeSpec as NodeSpec
 from .runtime import daemon as daemon
 from .runtime import get_node_specs as get_node_specs
-from .runtime import get_current_node_name as get_current_node_name
 from .runtime import Graph as Graph
 from .runtime import validate_nodes as validate_nodes
 from .timer import Timer as Timer

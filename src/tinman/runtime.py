@@ -31,35 +31,12 @@ import asyncio
 import inspect
 import signal
 from collections.abc import Awaitable, Callable, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from .oblog import Codec, PickleCodec
 from .pubsub import In, Out
 from .timer import Timer, ScaledTimer
-
-
-# ContextVar for tracking the currently executing node's name
-_current_node_name: ContextVar[str | None] = ContextVar("current_node_name", default=None)
-
-
-def get_current_node_name() -> str | None:
-    """Get the name of the currently executing node.
-    
-    Returns the node name when called from within a running node,
-    or None if called outside of node execution.
-    
-    This can be useful for logging, debugging, or conditional behavior
-    based on which node is running.
-    
-    Example:
-        >>> async def my_node(input: Annotated[In[str], "data"]) -> None:
-        ...     print(f"Running in node: {get_current_node_name()}")
-        ...     async for item in input:
-        ...         process(item)
-    """
-    return _current_node_name.get()
 
 
 # Default timeout for graceful shutdown before force-cancelling
@@ -574,16 +551,13 @@ async def _run_graph(
 
     async def run_node_and_close(node_fn: Callable) -> None:
         """Run a node and close its output channels when done."""
-        node_name, _, outputs, _, _, kwargs = node_info[node_fn]
-        # Set the contextvar so the node can access its name
-        token = _current_node_name.set(node_name)
+        _node_name, _, outputs, _, _, kwargs = node_info[node_fn]
         try:
             await node_fn(**kwargs)
         except asyncio.CancelledError:
             # Re-raise after closing outputs
             raise
         finally:
-            _current_node_name.reset(token)
             # Close output channels
             for _param_name, (channel_name, _) in outputs.items():
                 await runtime_channels[channel_name].out.close()

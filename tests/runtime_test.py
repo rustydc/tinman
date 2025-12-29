@@ -285,68 +285,6 @@ class TestTimerInjection:
         assert abs(time_after_sleep - 1_000_000_000) < 10_000_000  # Within 10ms
 
 
-class TestNodeNames:
-    """Tests for node naming and get_current_node_name."""
-    
-    @pytest.mark.asyncio
-    async def test_get_current_node_name_returns_name_during_execution(self):
-        """Test that get_current_node_name returns the node's name during execution."""
-        from tinman import get_current_node_name
-        from tinman.runtime import run_nodes
-        
-        captured_name = None
-        
-        async def my_producer(out: Annotated[Out[str], "data", StringCodec()]) -> None:
-            nonlocal captured_name
-            captured_name = get_current_node_name()
-            await out.publish("hello")
-        
-        consumer, _ = make_consumer_node("data", 1)
-        await run_nodes([my_producer, consumer], install_signal_handlers=False)
-        
-        assert captured_name == "my_producer"
-    
-    @pytest.mark.asyncio
-    async def test_get_current_node_name_returns_none_outside_node(self):
-        """Test that get_current_node_name returns None outside node execution."""
-        from tinman import get_current_node_name
-        
-        assert get_current_node_name() is None
-    
-    @pytest.mark.asyncio
-    async def test_get_current_node_name_with_disambiguated_names(self):
-        """Test that disambiguated names are reflected in get_current_node_name."""
-        from tinman import get_current_node_name
-        from tinman.runtime import run_nodes
-        
-        captured_names: list[str | None] = []
-        
-        async def worker(out: Annotated[Out[str], "data1", StringCodec()]) -> None:
-            captured_names.append(get_current_node_name())
-            await out.publish("hello")
-        worker1 = worker
-        
-        async def worker(out: Annotated[Out[str], "data2", StringCodec()]) -> None:
-            captured_names.append(get_current_node_name())
-            await out.publish("hello")
-        worker2 = worker
-        
-        async def final_consumer(
-            inp1: Annotated[In[str], "data1"],
-            inp2: Annotated[In[str], "data2"]
-        ) -> None:
-            async for _ in inp1:
-                pass
-            async for _ in inp2:
-                pass
-        
-        await run_nodes([worker1, worker2, final_consumer], install_signal_handlers=False)
-        
-        # Should have captured worker_1 and worker_2
-        assert "worker_1" in captured_names
-        assert "worker_2" in captured_names
-
-
 class TestDaemonNodes:
     @pytest.mark.asyncio
     async def test_daemon_node_cancelled_when_main_completes(self):

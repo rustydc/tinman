@@ -25,7 +25,7 @@ from .graphviz import graph_to_dot
 from .runtime import Graph
 from .playback import with_playback
 from .recording import with_recording
-from .runtime import NodeSpec, run_nodes
+from .runtime import NodeSpec
 from .oblog import enable_pickle_codec
 from .logging import with_log_capture
 from .stats import with_stats

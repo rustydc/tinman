@@ -101,11 +101,10 @@ class TestLogEntry:
 
     def test_from_record_captures_node_name(self):
         """Test that from_record captures the current node name."""
-        from tinman.runtime import _current_node_name
+        from tinman.logging import _node_name_context
         
         # Simulate being inside a node
-        token = _current_node_name.set("test_node")
-        try:
+        with _node_name_context("test_node"):
             record = logging.LogRecord(
                 name="test.logger",
                 level=logging.INFO,
@@ -118,8 +117,6 @@ class TestLogEntry:
             
             entry = LogEntry.from_record(record)
             assert entry.node_name == "test_node"
-        finally:
-            _current_node_name.reset(token)
 
     def test_from_record_node_name_none_outside_node(self):
         """Test that node_name is None when not in a node context."""

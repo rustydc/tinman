@@ -49,8 +49,7 @@ from .timer import create_timer as create_timer
 
 # Web viewer (optional - requires websockets)
 try:
-    from .web import WebSocketServer as WebSocketServer
-    from .web import create_websocket_server as create_websocket_server
+    from .web import GraphController as GraphController
 except ImportError:
     pass
 

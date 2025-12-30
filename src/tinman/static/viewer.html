@@ -47,6 +47,16 @@
         .status.connected { background: #0a5a2a; }
         .status.disconnected { background: #5a0a0a; }
         .status.connecting { background: #5a5a0a; }
+        .graph-status {
+            padding: 8px 12px;
+            margin-bottom: 15px;
+            border-radius: 4px;
+            font-size: 13px;
+            text-align: center;
+        }
+        .graph-status.idle { background: #3a3a1a; color: #cca; }
+        .graph-status.running { background: #0a5a2a; color: #4f8; }
+        .graph-status.stopped { background: #4a2a2a; color: #f88; }
         .data-panel {
             background: #16213e;
             padding: 15px;
@@ -70,14 +80,13 @@
             overflow: auto;
             white-space: pre-wrap;
         }
-        .controls { margin-bottom: 15px; }
+        .controls { margin-bottom: 15px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .controls input {
             padding: 8px 12px;
             border: none;
             border-radius: 4px;
             background: #0f3460;
             color: #fff;
-            margin-right: 10px;
         }
         .controls button {
             padding: 8px 16px;
@@ -89,6 +98,11 @@
             font-weight: bold;
         }
         .controls button:hover { background: #00a8cc; }
+        .controls button:disabled { background: #555; color: #888; cursor: not-allowed; }
+        .controls button.run-btn { background: #4ade80; }
+        .controls button.run-btn:hover { background: #22c55e; }
+        .controls button.stop-btn { background: #f87171; }
+        .controls button.stop-btn:hover { background: #ef4444; }
         
         /* Log pane styles */
         .log-pane {
@@ -142,6 +156,15 @@
         .node-color-3 { color: #fb923c; }
         .node-color-4 { color: #4ade80; }
         .node-color-5 { color: #60a5fa; }
+        
+        .error-msg {
+            background: #5a1a1a;
+            color: #f88;
+            padding: 10px;
+            border-radius: 4px;
+            margin-bottom: 15px;
+            font-size: 13px;
+        }
     </style>
     <!-- Load msgpack from CDN -->
     <script src="https://cdn.jsdelivr.net/npm/@msgpack/msgpack@3.0.0-beta2/dist.es5+umd/msgpack.min.js"></script>
@@ -151,9 +174,13 @@
     
     <div class="controls">
         <input type="text" id="ws-url" value="ws://localhost:8765" placeholder="WebSocket URL">
-        <button onclick="connect()">Connect</button>
-        <button onclick="disconnect()">Disconnect</button>
+        <button onclick="connect()" id="connect-btn">Connect</button>
+        <button onclick="disconnect()" id="disconnect-btn">Disconnect</button>
+        <button onclick="runGraph()" id="run-btn" class="run-btn" disabled>▶ Run</button>
+        <button onclick="stopGraph()" id="stop-btn" class="stop-btn" disabled>■ Stop</button>
     </div>
+    
+    <div id="error-container"></div>
     
     <!-- Log pane at top -->
     <div class="log-pane" id="log-pane" style="display: none;">
@@ -169,6 +196,7 @@
     <div class="container">
         <div class="sidebar">
             <div id="status" class="status disconnected">Disconnected</div>
+            <div id="graph-status" class="graph-status idle" style="display: none;">idle</div>
             <h3 style="margin-bottom: 10px;">Channels</h3>
             <ul id="channel-list" class="channel-list">
                 <li class="channel-item" style="color: #666;">Connect to see channels</li>
@@ -252,6 +280,8 @@
         let channelCounts = {};
         let channelLastTime = {};
         let channelHz = {};
+        let graphState = 'idle';
+        let availableChannels = [];
         
         function connect() {
             const url = document.getElementById('ws-url').value;
@@ -262,12 +292,12 @@
             
             ws.onopen = () => {
                 setStatus('connected', 'Connected');
-                // Request available channels by subscribing to nothing
-                ws.send(JSON.stringify({subscribe: []}));
             };
             
             ws.onclose = () => {
                 setStatus('disconnected', 'Disconnected');
+                setGraphStatus('idle');
+                updateButtons();
                 ws = null;
             };
             
@@ -280,14 +310,79 @@
                 if (typeof event.data === 'string') {
                     // JSON control message
                     const msg = JSON.parse(event.data);
-                    if (msg.available) {
-                        updateChannelList(msg.available);
-                    }
+                    handleControlMessage(msg);
                 } else {
                     // Binary msgpack data message
                     handleBinaryMessage(event.data);
                 }
             };
+        }
+        
+        function handleControlMessage(msg) {
+            // Handle channel list (sent on connect and after subscribe)
+            if (msg.channels) {
+                availableChannels = msg.channels;
+                updateChannelList(msg.channels);
+            }
+            
+            // Handle status updates
+            if (msg.status) {
+                setGraphStatus(msg.status);
+            }
+            
+            // Handle errors
+            if (msg.error) {
+                showError(msg.error);
+            }
+            
+            // Handle subscription confirmations
+            if (msg.subscribed) {
+                // Update local subscription state
+                msg.subscribed.forEach(ch => subscriptions.add(ch));
+                updateChannelListUI();
+            }
+            
+            updateButtons();
+        }
+        
+        function runGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                clearError();
+                ws.send(JSON.stringify({run: true}));
+            }
+        }
+        
+        function stopGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({stop: true}));
+            }
+        }
+        
+        function setGraphStatus(status) {
+            graphState = status;
+            const el = document.getElementById('graph-status');
+            el.className = 'graph-status ' + status;
+            el.textContent = status.charAt(0).toUpperCase() + status.slice(1);
+            el.style.display = 'block';
+            updateButtons();
+        }
+        
+        function updateButtons() {
+            const connected = ws && ws.readyState === WebSocket.OPEN;
+            const runBtn = document.getElementById('run-btn');
+            const stopBtn = document.getElementById('stop-btn');
+            
+            runBtn.disabled = !connected || graphState === 'running';
+            stopBtn.disabled = !connected || graphState !== 'running';
+        }
+        
+        function showError(message) {
+            const container = document.getElementById('error-container');
+            container.innerHTML = `<div class="error-msg">⚠️ ${escapeHtml(message)}</div>`;
+        }
+        
+        function clearError() {
+            document.getElementById('error-container').innerHTML = '';
         }
         
         function disconnect() {
@@ -307,7 +402,7 @@
             const list = document.getElementById('channel-list');
             list.innerHTML = '';
             
-            // Auto-subscribe to logs if available
+            // Auto-subscribe to logs if available and not already subscribed
             if (channels.includes('logs') && !subscriptions.has('logs')) {
                 subscriptions.add('logs');
                 ws.send(JSON.stringify({subscribe: ['logs']}));
@@ -320,12 +415,22 @@
                 
                 const li = document.createElement('li');
                 li.className = 'channel-item' + (subscriptions.has(ch) ? ' subscribed' : '');
+                li.dataset.channel = ch;
                 li.innerHTML = `
                     <span>${ch}</span>
                     <span class="count" id="count-${ch}">0</span>
                 `;
                 li.onclick = () => toggleSubscription(ch);
                 list.appendChild(li);
+            });
+        }
+        
+        function updateChannelListUI() {
+            document.querySelectorAll('.channel-item').forEach(el => {
+                const ch = el.dataset.channel;
+                if (ch) {
+                    el.classList.toggle('subscribed', subscriptions.has(ch));
+                }
             });
         }
         
@@ -339,11 +444,7 @@
                 ws.send(JSON.stringify({subscribe: [channel]}));
                 addDataPanel(channel);
             }
-            // Update UI
-            document.querySelectorAll('.channel-item').forEach(el => {
-                const name = el.querySelector('span').textContent;
-                el.classList.toggle('subscribed', subscriptions.has(name));
-            });
+            updateChannelListUI();
         }
         
         function addDataPanel(channel) {

@@ -319,6 +319,19 @@ class LogHandler(logging.Handler):
 
             Uses virtual time via tinman.timer context (set by runtime).
             """
+            # Reset handler state for re-runs
+            handler._closed = False
+            # Clear any stale entries from previous runs
+            while not queue.empty():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+            # Re-attach to logger if previously detached
+            if handler._attached_logger is None and hasattr(handler, '_original_logger_arg'):
+                handler.attach_to(handler._original_logger_arg)
+
             # Install timer log factory for virtual timestamps
             install_timer_log_factory()
             try:
@@ -387,13 +400,14 @@ class LogHandler(logging.Handler):
             target = logger
         target.addHandler(self)
         self._attached_logger = target
+        self._original_logger_arg = logger  # Store original arg for re-attachment
 
     def _cleanup(self) -> None:
-        """Remove handler from logger and close. Called by node on shutdown."""
+        """Remove handler from logger. Called by node on shutdown."""
         if self._attached_logger is not None:
             self._attached_logger.removeHandler(self)
             self._attached_logger = None
-        self.close()
+        # Don't call close() - keep handler usable for re-runs
 
     def close(self) -> None:
         """Close the handler and signal the node to stop."""

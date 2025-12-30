@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tinman Point Cloud Viewer</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #1a1a2e; 
+            color: #eee;
+            overflow: hidden;
+        }
+        #map-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        .control-panel {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(22, 33, 62, 0.95);
+            padding: 15px;
+            border-radius: 8px;
+            z-index: 1000;
+            min-width: 280px;
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+        }
+        .control-panel h1 {
+            font-size: 18px;
+            margin-bottom: 15px;
+            color: #00d4ff;
+        }
+        .control-group {
+            margin-bottom: 15px;
+        }
+        .control-group label {
+            display: block;
+            font-size: 12px;
+            color: #888;
+            margin-bottom: 5px;
+        }
+        .control-group input[type="text"],
+        .control-group input[type="number"],
+        .control-group select {
+            width: 100%;
+            padding: 8px;
+            border: none;
+            border-radius: 4px;
+            background: #0f3460;
+            color: #fff;
+            font-size: 13px;
+        }
+        .control-group input[type="range"] {
+            width: 100%;
+        }
+        .btn-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 13px;
+            flex: 1;
+        }
+        .btn-connect { background: #00d4ff; color: #000; }
+        .btn-connect:hover { background: #00a8cc; }
+        .btn-run { background: #4ade80; color: #000; }
+        .btn-run:hover { background: #22c55e; }
+        .btn-stop { background: #f87171; color: #000; }
+        .btn-stop:hover { background: #ef4444; }
+        .btn:disabled { background: #555; color: #888; cursor: not-allowed; }
+        
+        .status-bar {
+            padding: 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            margin-bottom: 10px;
+            text-align: center;
+        }
+        .status-bar.disconnected { background: #5a0a0a; }
+        .status-bar.connecting { background: #5a5a0a; }
+        .status-bar.connected { background: #0a5a2a; }
+        .status-bar.running { background: #0a5a2a; border: 2px solid #4ade80; }
+        
+        .stats-panel {
+            background: #0a0a1a;
+            padding: 10px;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 11px;
+            line-height: 1.6;
+        }
+        .stats-row {
+            display: flex;
+            justify-content: space-between;
+        }
+        .stats-label { color: #888; }
+        .stats-value { color: #4ade80; }
+        
+        .slider-value {
+            display: inline-block;
+            color: #00d4ff;
+            font-size: 12px;
+            margin-left: 8px;
+        }
+        
+        .color-mode-btns {
+            display: flex;
+            gap: 4px;
+        }
+        .color-mode-btn {
+            flex: 1;
+            padding: 6px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            background: #0f3460;
+            color: #aaa;
+        }
+        .color-mode-btn.active {
+            background: #00d4ff;
+            color: #000;
+        }
+        
+        .imu-display {
+            background: #0a0a1a;
+            padding: 10px;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 10px;
+            margin-top: 10px;
+        }
+        .imu-section {
+            margin-bottom: 8px;
+        }
+        .imu-section-title {
+            color: #00d4ff;
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+        .imu-values {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 4px;
+        }
+        .imu-axis {
+            text-align: center;
+        }
+        .imu-axis-label { color: #666; font-size: 9px; }
+        .imu-axis-value { color: #4ade80; }
+    </style>
+    <!-- Load deck.gl and msgpack from CDN -->
+    <script src="https://unpkg.com/deck.gl@9.0.16/dist.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@msgpack/msgpack@3.0.0-beta2/dist.es5+umd/msgpack.min.js"></script>
+</head>
+<body>
+    <div id="map-container"></div>
+    
+    <div class="control-panel">
+        <h1>🔮 Point Cloud Viewer</h1>
+        
+        <div class="status-bar disconnected" id="status">Disconnected</div>
+        
+        <div class="control-group">
+            <label>WebSocket URL</label>
+            <input type="text" id="ws-url" value="ws://localhost:8765">
+        </div>
+        
+        <div class="btn-row">
+            <button class="btn btn-connect" id="connect-btn" onclick="connect()">Connect</button>
+            <button class="btn btn-run" id="run-btn" onclick="runGraph()" disabled>▶ Run</button>
+            <button class="btn btn-stop" id="stop-btn" onclick="stopGraph()" disabled>■ Stop</button>
+        </div>
+        
+        <div class="control-group">
+            <label>Point Size <span class="slider-value" id="point-size-value">3 cm</span></label>
+            <input type="range" id="point-size" min="1" max="20" value="3" step="1" 
+                   onchange="updatePointSize(this.value)">
+        </div>
+        
+        <div class="control-group">
+            <label>History (frames) <span class="slider-value" id="history-value">100</span></label>
+            <input type="range" id="history" min="1" max="5000" value="100" step="10"
+                   onchange="updateHistory(this.value)">
+        </div>
+        
+        <div class="control-group">
+            <label>Color Mode</label>
+            <div class="color-mode-btns">
+                <button class="color-mode-btn active" onclick="setColorMode('intensity')">Intensity</button>
+                <button class="color-mode-btn" onclick="setColorMode('height')">Height</button>
+                <button class="color-mode-btn" onclick="setColorMode('distance')">Distance</button>
+                <button class="color-mode-btn" onclick="setColorMode('time')">Time</button>
+            </div>
+        </div>
+        
+        <div class="control-group">
+            <label>Point Cloud Statistics</label>
+            <div class="stats-panel">
+                <div class="stats-row">
+                    <span class="stats-label">Frames received:</span>
+                    <span class="stats-value" id="stat-frames">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Points visible:</span>
+                    <span class="stats-value" id="stat-points">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Frame rate:</span>
+                    <span class="stats-value" id="stat-hz">0 Hz</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Last seq:</span>
+                    <span class="stats-value" id="stat-seq">-</span>
+                </div>
+            </div>
+        </div>
+        
+        <div class="control-group" id="imu-container" style="display: none;">
+            <label>IMU Data</label>
+            <div class="imu-display">
+                <div class="imu-section">
+                    <div class="imu-section-title">Orientation (Quaternion)</div>
+                    <div class="imu-values" id="imu-quat">
+                        <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">-</div></div>
+                    </div>
+                </div>
+                <div class="imu-section">
+                    <div class="imu-section-title">Angular Velocity (rad/s)</div>
+                    <div class="imu-values" id="imu-gyro">
+                        <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">-</div></div>
+                    </div>
+                </div>
+                <div class="imu-section">
+                    <div class="imu-section-title">Linear Acceleration (m/s²)</div>
+                    <div class="imu-values" id="imu-accel">
+                        <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">-</div></div>
+                        <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">-</div></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Extension type code for numpy arrays (must match Python)
+        const EXT_NUMPY = 1;
+        
+        // Helper to create aligned typed array from potentially unaligned data
+        function createAlignedTypedArray(TypedArrayClass, sourceBuffer, sourceOffset, length) {
+            const bytesPerElement = TypedArrayClass.BYTES_PER_ELEMENT;
+            const byteLength = length * bytesPerElement;
+            
+            // Check if already aligned
+            if (sourceOffset % bytesPerElement === 0) {
+                return new TypedArrayClass(sourceBuffer, sourceOffset, length);
+            }
+            
+            // Not aligned - copy to new aligned buffer
+            const alignedBuffer = new ArrayBuffer(byteLength);
+            const src = new Uint8Array(sourceBuffer, sourceOffset, byteLength);
+            const dst = new Uint8Array(alignedBuffer);
+            dst.set(src);
+            return new TypedArrayClass(alignedBuffer);
+        }
+        
+        // Create msgpack decoder with numpy extension support
+        const extensionCodec = new MessagePack.ExtensionCodec();
+        extensionCodec.register({
+            type: EXT_NUMPY,
+            decode: (data) => {
+                const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+                let offset = 0;
+                
+                // Read dtype
+                const dtypeLen = view.getUint8(offset);
+                offset += 1;
+                const dtypeStr = new TextDecoder().decode(data.slice(offset, offset + dtypeLen));
+                offset += dtypeLen;
+                
+                // Read shape
+                const ndim = view.getUint8(offset);
+                offset += 1;
+                const shape = [];
+                for (let i = 0; i < ndim; i++) {
+                    shape.push(view.getUint32(offset, true));  // little-endian
+                    offset += 4;
+                }
+                
+                // Calculate total size
+                const size = shape.reduce((a, b) => a * b, 1);
+                
+                // Calculate absolute offset in original buffer
+                const dataOffset = data.byteOffset + offset;
+                let arr;
+                
+                // Map numpy dtype to TypedArray (handle alignment)
+                if (dtypeStr.includes('f4') || dtypeStr === '<f4' || dtypeStr === 'float32') {
+                    arr = createAlignedTypedArray(Float32Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('f8') || dtypeStr === '<f8' || dtypeStr === 'float64') {
+                    arr = createAlignedTypedArray(Float64Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('i4') || dtypeStr === '<i4' || dtypeStr === 'int32') {
+                    arr = createAlignedTypedArray(Int32Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('i8') || dtypeStr === '<i8' || dtypeStr === 'int64') {
+                    arr = createAlignedTypedArray(BigInt64Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('i2') || dtypeStr === '<i2' || dtypeStr === 'int16') {
+                    arr = createAlignedTypedArray(Int16Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('u1') || dtypeStr === '|u1' || dtypeStr === 'uint8') {
+                    arr = new Uint8Array(data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('u2') || dtypeStr === '<u2' || dtypeStr === 'uint16') {
+                    arr = createAlignedTypedArray(Uint16Array, data.buffer, dataOffset, size);
+                } else {
+                    // Default to raw bytes
+                    arr = new Uint8Array(data.buffer, dataOffset, size);
+                }
+                
+                return { data: arr, shape: shape, dtype: dtypeStr };
+            }
+        });
+
+        // State
+        let ws = null;
+        let graphState = 'idle';
+        let pointSize = 3;
+        let maxHistory = 100;
+        let colorMode = 'intensity';
+        let frameCount = 0;
+        let lastFrameTime = Date.now();
+        let frameRateHistory = [];
+        
+        // Point cloud history buffer
+        let pointCloudHistory = [];
+        
+        // deck.gl instance
+        let deckInstance = null;
+        
+        // Initialize deck.gl with OrbitView for 3D point clouds
+        function initDeck() {
+            deckInstance = new deck.DeckGL({
+                container: 'map-container',
+                views: new deck.OrbitView({
+                    orbitAxis: 'Z',  // Z-up
+                    fov: 50,
+                }),
+                initialViewState: {
+                    target: [0, 0, 0],
+                    rotationX: 45,
+                    rotationOrbit: -45,
+                    zoom: 3,
+                    minZoom: -2,
+                    maxZoom: 10,
+                },
+                controller: {
+                    inertia: true,
+                    scrollZoom: { smooth: true },
+                },
+                parameters: {
+                    clearColor: [0.05, 0.05, 0.1, 1],
+                },
+                layers: [],
+            });
+        }
+        
+        // Color functions
+        function intensityToColor(intensity, age) {
+            // Intensity-based coloring with age fade
+            const i = intensity / 255;
+            //const fade = Math.max(0.2, 1 - age * 0.8);
+            const fade = 1.0;
+            return [
+                Math.floor(i * 255 * fade),
+                Math.floor(i * 200 * fade),
+                Math.floor((0.5 + i * 0.5) * 255 * fade),
+                200
+            ];
+        }
+        
+        function heightToColor(z, minZ, maxZ, age) {
+            // Height-based rainbow coloring
+            const fade = Math.max(0.2, 1 - age * 0.8);
+            const t = (z - minZ) / (maxZ - minZ + 0.001);
+            
+            // Rainbow: blue -> cyan -> green -> yellow -> red
+            let r, g, b;
+            if (t < 0.25) {
+                const s = t / 0.25;
+                r = 0; g = s; b = 1;
+            } else if (t < 0.5) {
+                const s = (t - 0.25) / 0.25;
+                r = 0; g = 1; b = 1 - s;
+            } else if (t < 0.75) {
+                const s = (t - 0.5) / 0.25;
+                r = s; g = 1; b = 0;
+            } else {
+                const s = (t - 0.75) / 0.25;
+                r = 1; g = 1 - s; b = 0;
+            }
+            
+            return [
+                Math.floor(r * 255 * fade),
+                Math.floor(g * 255 * fade),
+                Math.floor(b * 255 * fade),
+                200
+            ];
+        }
+        
+        function distanceToColor(x, y, z, age) {
+            // Distance from origin coloring
+            const dist = Math.sqrt(x*x + y*y + z*z);
+            const fade = Math.max(0.2, 1 - age * 0.8);
+            const t = Math.min(1, dist / 15);  // Normalize to 15m
+            
+            // Blue (close) -> White (far)
+            return [
+                Math.floor((0.3 + t * 0.7) * 255 * fade),
+                Math.floor((0.5 + t * 0.5) * 255 * fade),
+                Math.floor(255 * fade),
+                200
+            ];
+        }
+        
+        function timeToColor(age) {
+            // Time-based coloring: newest = green, oldest = red
+            const t = age;
+            return [
+                Math.floor(t * 255),
+                Math.floor((1 - t) * 255),
+                50,
+                200
+            ];
+        }
+        
+        // Update point cloud visualization
+        function updatePointClouds() {
+            if (!deckInstance) return;
+            
+            // Flatten all points from history
+            const allPoints = [];
+            const historyLen = pointCloudHistory.length;
+            
+            // Calculate z range for height coloring
+            let minZ = Infinity, maxZ = -Infinity;
+            if (colorMode === 'height') {
+                for (let i = 0; i < historyLen; i++) {
+                    const pc = pointCloudHistory[i];
+                    const points = pc.points.data;
+                    const shape = pc.points.shape;
+                    const numPoints = shape[0];
+                    for (let j = 0; j < numPoints; j++) {
+                        const z = points[j * 3 + 2];
+                        if (z < minZ) minZ = z;
+                        if (z > maxZ) maxZ = z;
+                    }
+                }
+            }
+            
+            for (let i = 0; i < historyLen; i++) {
+                const pc = pointCloudHistory[i];
+                const age = 1 - i / historyLen;  // 0 = newest, 1 = oldest
+                
+                const points = pc.points.data;
+                const intensities = pc.intensities ? pc.intensities.data : null;
+                const shape = pc.points.shape;
+                const numPoints = shape[0];
+                
+                for (let j = 0; j < numPoints; j++) {
+                    const x = points[j * 3];
+                    const y = points[j * 3 + 1];
+                    const z = points[j * 3 + 2];
+                    const intensity = intensities ? intensities[j] : 128;
+                    
+                    let color;
+                    switch (colorMode) {
+                        case 'intensity':
+                            color = intensityToColor(intensity, age);
+                            break;
+                        case 'height':
+                            color = heightToColor(z, minZ, maxZ, age);
+                            break;
+                        case 'distance':
+                            color = distanceToColor(x, y, z, age);
+                            break;
+                        case 'time':
+                            color = timeToColor(age);
+                            break;
+                        default:
+                            color = intensityToColor(intensity, age);
+                    }
+                    
+                    allPoints.push({
+                        position: [x, y, z],
+                        color: color,
+                    });
+                }
+            }
+            
+            // Update stats
+            document.getElementById('stat-points').textContent = allPoints.length.toLocaleString();
+            
+            // Create ground grid for reference
+            const gridLines = [];
+            const gridSize = 20;  // meters
+            const gridStep = 2;   // meter spacing
+            for (let i = -gridSize; i <= gridSize; i += gridStep) {
+                // Lines parallel to X axis
+                gridLines.push({
+                    start: [-gridSize, i, 0],
+                    end: [gridSize, i, 0],
+                });
+                // Lines parallel to Y axis
+                gridLines.push({
+                    start: [i, -gridSize, 0],
+                    end: [i, gridSize, 0],
+                });
+            }
+            
+            const gridLayer = new deck.LineLayer({
+                id: 'grid',
+                data: gridLines,
+                getSourcePosition: d => d.start,
+                getTargetPosition: d => d.end,
+                getColor: [60, 60, 80, 150],
+                getWidth: 1,
+                coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+            });
+            
+            // Create axis lines
+            const axisLines = [
+                { start: [0, 0, 0], end: [3, 0, 0], color: [255, 80, 80, 200] },  // X - red
+                { start: [0, 0, 0], end: [0, 3, 0], color: [80, 255, 80, 200] },  // Y - green  
+                { start: [0, 0, 0], end: [0, 0, 3], color: [80, 80, 255, 200] },  // Z - blue
+            ];
+            
+            const axisLayer = new deck.LineLayer({
+                id: 'axes',
+                data: axisLines,
+                getSourcePosition: d => d.start,
+                getTargetPosition: d => d.end,
+                getColor: d => d.color,
+                getWidth: 3,
+                coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+            });
+            
+            // Create PointCloudLayer
+            const pointLayer = new deck.PointCloudLayer({
+                id: 'point-cloud',
+                data: allPoints,
+                getPosition: d => d.position,
+                getColor: d => d.color,
+                pointSize: pointSize * 0.01,  // Convert to meters (slider 1-10 → 0.01-0.1m)
+                coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                sizeUnits: 'meters',
+            });
+            
+            deckInstance.setProps({ layers: [gridLayer, axisLayer, pointLayer] });
+        }
+        
+        // Handle incoming point cloud data
+        function handlePointCloud(data) {
+            frameCount++;
+            
+            // Calculate frame rate
+            const now = Date.now();
+            const dt = now - lastFrameTime;
+            lastFrameTime = now;
+            frameRateHistory.push(1000 / dt);
+            if (frameRateHistory.length > 30) frameRateHistory.shift();
+            const avgHz = frameRateHistory.reduce((a, b) => a + b, 0) / frameRateHistory.length;
+            
+            // Update stats
+            document.getElementById('stat-frames').textContent = frameCount;
+            document.getElementById('stat-hz').textContent = avgHz.toFixed(1) + ' Hz';
+            document.getElementById('stat-seq').textContent = data.seq || '-';
+            
+            // Add to history (newest at front)
+            pointCloudHistory.unshift(data);
+            
+            // Trim history
+            while (pointCloudHistory.length > maxHistory) {
+                pointCloudHistory.pop();
+            }
+            
+            // Throttle updates for performance
+            requestAnimationFrame(updatePointClouds);
+        }
+        
+        // Handle IMU data
+        function handleImu(data) {
+            document.getElementById('imu-container').style.display = 'block';
+            
+            // Update quaternion
+            const quatEl = document.getElementById('imu-quat');
+            if (data.quaternion && data.quaternion.data) {
+                const q = data.quaternion.data;
+                quatEl.innerHTML = `
+                    <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">${Number(q[0]).toFixed(3)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">${Number(q[1]).toFixed(3)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">${Number(q[2]).toFixed(3)}</div></div>
+                `;
+            }
+            
+            // Update angular velocity
+            const gyroEl = document.getElementById('imu-gyro');
+            if (data.angular_velocity && data.angular_velocity.data) {
+                const g = data.angular_velocity.data;
+                gyroEl.innerHTML = `
+                    <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">${Number(g[0]).toFixed(2)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">${Number(g[1]).toFixed(2)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">${Number(g[2]).toFixed(2)}</div></div>
+                `;
+            }
+            
+            // Update linear acceleration
+            const accelEl = document.getElementById('imu-accel');
+            if (data.linear_acceleration && data.linear_acceleration.data) {
+                const a = data.linear_acceleration.data;
+                accelEl.innerHTML = `
+                    <div class="imu-axis"><div class="imu-axis-label">X</div><div class="imu-axis-value">${Number(a[0]).toFixed(2)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Y</div><div class="imu-axis-value">${Number(a[1]).toFixed(2)}</div></div>
+                    <div class="imu-axis"><div class="imu-axis-label">Z</div><div class="imu-axis-value">${Number(a[2]).toFixed(2)}</div></div>
+                `;
+            }
+        }
+        
+        // Handle binary msgpack messages
+        function handleBinaryMessage(arrayBuffer) {
+            try {
+                const data = MessagePack.decode(new Uint8Array(arrayBuffer), { extensionCodec });
+                
+                if (data.channel === 'pointclouds') {
+                    handlePointCloud(data.data);
+                } else if (data.channel === 'imu') {
+                    handleImu(data.data);
+                }
+            } catch (e) {
+                console.error('Failed to decode message:', e);
+            }
+        }
+        
+        // Handle JSON control messages
+        function handleControlMessage(msg) {
+            if (msg.status) {
+                setGraphStatus(msg.status);
+            }
+            if (msg.channels) {
+                // Auto-subscribe to pointclouds and imu channels
+                const toSubscribe = msg.channels.filter(ch => 
+                    ch === 'pointclouds' || ch === 'imu'
+                );
+                if (toSubscribe.length > 0 && ws) {
+                    ws.send(JSON.stringify({ subscribe: toSubscribe }));
+                }
+            }
+            if (msg.error) {
+                console.error('Server error:', msg.error);
+            }
+            updateButtons();
+        }
+        
+        // WebSocket connection
+        function connect() {
+            const url = document.getElementById('ws-url').value;
+            setStatus('connecting', 'Connecting...');
+            
+            ws = new WebSocket(url);
+            ws.binaryType = 'arraybuffer';
+            
+            ws.onopen = () => {
+                setStatus('connected', 'Connected');
+                updateButtons();
+            };
+            
+            ws.onclose = () => {
+                setStatus('disconnected', 'Disconnected');
+                setGraphStatus('idle');
+                updateButtons();
+                ws = null;
+            };
+            
+            ws.onerror = (e) => {
+                setStatus('disconnected', 'Connection Error');
+                console.error('WebSocket error:', e);
+            };
+            
+            ws.onmessage = (event) => {
+                if (typeof event.data === 'string') {
+                    handleControlMessage(JSON.parse(event.data));
+                } else {
+                    handleBinaryMessage(event.data);
+                }
+            };
+        }
+        
+        function runGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                // Reset state for new run
+                pointCloudHistory = [];
+                frameCount = 0;
+                frameRateHistory = [];
+                ws.send(JSON.stringify({ run: true }));
+            }
+        }
+        
+        function stopGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ stop: true }));
+            }
+        }
+        
+        function setStatus(cls, text) {
+            const el = document.getElementById('status');
+            el.className = 'status-bar ' + cls;
+            el.textContent = text;
+        }
+        
+        function setGraphStatus(status) {
+            graphState = status;
+            const statusEl = document.getElementById('status');
+            if (status === 'running') {
+                statusEl.className = 'status-bar running';
+                statusEl.textContent = 'Running';
+            } else if (ws && ws.readyState === WebSocket.OPEN) {
+                statusEl.className = 'status-bar connected';
+                statusEl.textContent = status === 'stopped' ? 'Stopped' : 'Connected';
+            }
+            updateButtons();
+        }
+        
+        function updateButtons() {
+            const connected = ws && ws.readyState === WebSocket.OPEN;
+            document.getElementById('run-btn').disabled = !connected || graphState === 'running';
+            document.getElementById('stop-btn').disabled = !connected || graphState !== 'running';
+            document.getElementById('connect-btn').textContent = connected ? 'Disconnect' : 'Connect';
+            document.getElementById('connect-btn').onclick = connected ? disconnect : connect;
+        }
+        
+        function disconnect() {
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        }
+        
+        function updatePointSize(value) {
+            pointSize = parseFloat(value);
+            document.getElementById('point-size-value').textContent = value + ' cm';
+            updatePointClouds();
+        }
+        
+        function updateHistory(value) {
+            maxHistory = parseInt(value);
+            document.getElementById('history-value').textContent = value;
+            // Trim history if needed
+            while (pointCloudHistory.length > maxHistory) {
+                pointCloudHistory.pop();
+            }
+            updatePointClouds();
+        }
+        
+        function setColorMode(mode) {
+            colorMode = mode;
+            // Update button states
+            document.querySelectorAll('.color-mode-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.textContent.toLowerCase() === mode);
+            });
+            updatePointClouds();
+        }
+        
+        // Initialize on load
+        window.onload = initDeck;
+    </script>
+</body>
+</html>

@@ -558,7 +558,6 @@ def serve(
     *,
     host: str = "localhost",
     port: int = 8765,
-    wait: bool = False,
     log_dir: Path | None = None,
     no_log: bool = False,
     pickle: bool = False,
@@ -569,10 +568,10 @@ def serve(
     timeline: Path | None = None,
     graph: Path | None = None,
 ) -> None:
-    """Run a node graph with a WebSocket server for live viewing.
+    """Serve a node graph via WebSocket with run/stop control.
 
-    This starts a WebSocket server that streams channel data to connected
-    web clients. Open the viewer URL in a browser to see live data.
+    Starts a WebSocket server that accepts commands to run/stop the graph
+    and streams channel data to subscribed clients.
 
     Parameters
     ----------
@@ -582,9 +581,6 @@ def serve(
         Host to bind the WebSocket server to. Default: localhost.
     port
         Port for the WebSocket server. Default: 8765.
-    wait
-        Wait for a WebSocket client to connect before starting the graph.
-        Useful for ensuring no data is missed at startup.
     log_dir
         Directory to log all output channels. Default: ~/.tinman/logs/TIMESTAMP/
     no_log
@@ -608,11 +604,10 @@ def serve(
     --------
     $ tinman serve myapp.nodes:producer,consumer
     $ tinman serve myapp:nodes --port 9000
-    $ tinman serve myapp:nodes --wait  # wait for viewer to connect
     $ tinman serve myapp:nodes --host 0.0.0.0 --port 8080  # allow external connections
     """
     try:
-        from .web import WebSocketServer
+        from .web import GraphController
     except ImportError:
         print(
             "Error: WebSocket support requires 'websockets' and 'msgpack' packages.",
@@ -664,26 +659,8 @@ def serve(
     if viewer_path.exists():
         print(f"Open viewer: file://{viewer_path}")
 
-    async def run_with_server():
-        nonlocal g
-        # Create and start WebSocket server
-        server = WebSocketServer(host=host, port=port)
-        await server.start()
-
-        # Add server node to graph
-        g = Graph(list(g.specs) + [server.as_node()], g.timer)
-
-        if wait:
-            print("⏳ Waiting for WebSocket client to subscribe...")
-            await server.wait_for_subscription()
-            print("✅ Client subscribed! Starting graph...")
-
-        try:
-            await g.run()
-        finally:
-            await server.stop()
-
-    asyncio.run(run_with_server())
+    controller = GraphController(g, host=host, port=port)
+    asyncio.run(controller.serve_forever())
 
 
 @app.command

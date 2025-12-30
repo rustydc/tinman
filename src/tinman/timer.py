@@ -22,7 +22,7 @@ The module-level functions use a contextvar set automatically by the runtime,
 so nodes can access the graph's timer without explicit injection:
 
     from tinman import timer
-    
+
     async def my_node(input: In[str]) -> None:
         now = timer.time_ns()
         await timer.sleep(1.0)
@@ -53,13 +53,13 @@ if TYPE_CHECKING:
 # Current timer context (set by runtime for playback modes)
 # =============================================================================
 
-_current_timer: ContextVar["Timer | None"] = ContextVar("current_timer", default=None)
+_current_timer: ContextVar[Timer | None] = ContextVar("current_timer", default=None)
 
 
 @contextmanager
-def _timer_context(timer: "Timer"):
+def _timer_context(timer: Timer):
     """Context manager to override the current timer.
-    
+
     Used by the runtime to install ScaledTimer or FastForwardTimer
     for playback modes. Not needed for real-time execution.
     """
@@ -71,16 +71,16 @@ def _timer_context(timer: "Timer"):
 
 
 # Default real-time timer instance
-_default_timer: "ScaledTimer" = None  # type: ignore  # Initialized after class definition
+_default_timer: ScaledTimer = None  # type: ignore  # Initialized after class definition
 
 
-def get_timer() -> "Timer":
+def get_timer() -> Timer:
     """Get the current timer.
-    
+
     Returns the timer for the current context. If a playback timer
     has been installed (ScaledTimer with speed != 1.0, or FastForwardTimer),
     returns that. Otherwise returns the default real-time timer.
-    
+
     This always succeeds - there's always a timer available.
     """
     timer = _current_timer.get()
@@ -91,16 +91,16 @@ def get_timer() -> "Timer":
 
 def time_ns() -> int:
     """Get current time in nanoseconds.
-    
+
     Returns the current time from the active timer. During playback,
     this returns virtual time; during live execution, wall clock time.
-    
+
     This function always works, even outside of a graph execution context.
     Outside a graph, it returns wall clock time.
-        
+
     Example:
         >>> from tinman import timer
-        >>> 
+        >>>
         >>> async def my_node(input: In[str]) -> None:
         ...     now = timer.time_ns()
         ...     print(f"Current time: {now}")
@@ -110,17 +110,17 @@ def time_ns() -> int:
 
 async def sleep(seconds: float) -> None:
     """Sleep for the specified duration.
-    
+
     Uses the active timer, so during fast-forward playback this may
     return immediately when virtual time advances. Outside of playback,
     this is equivalent to asyncio.sleep().
-    
+
     Args:
         seconds: Duration to sleep in seconds.
-        
+
     Example:
         >>> from tinman import timer
-        >>> 
+        >>>
         >>> async def my_node(input: In[str]) -> None:
         ...     await timer.sleep(1.0)  # Sleep for 1 second (virtual time)
     """
@@ -129,15 +129,15 @@ async def sleep(seconds: float) -> None:
 
 async def sleep_until(target_ns: int) -> None:
     """Sleep until the specified timestamp.
-    
+
     No-op if the target time has already passed.
-    
+
     Args:
         target_ns: Target timestamp in nanoseconds.
-        
+
     Example:
         >>> from tinman import timer
-        >>> 
+        >>>
         >>> async def my_node(input: In[str]) -> None:
         ...     # Wait until a specific time
         ...     await timer.sleep_until(target_timestamp)
@@ -147,18 +147,18 @@ async def sleep_until(target_ns: int) -> None:
 
 async def periodic(period: float) -> AsyncIterator[int]:
     """Yield timestamps at regular intervals.
-    
+
     Uses sleep_until for precise timing that doesn't drift.
-    
+
     Args:
         period: Interval between yields in seconds.
-        
+
     Yields:
         Current timestamp in nanoseconds after each period.
-        
+
     Example:
         >>> from tinman import timer
-        >>> 
+        >>>
         >>> async def my_node(output: Out[str]) -> None:
         ...     async for t in timer.periodic(1.0):
         ...         await output.publish(f"tick at {t}")
@@ -336,7 +336,7 @@ class FastForwardTimer(TimerBase):
     This timer combines two modes of time advancement:
     1. **During execution**: Time advances at wall-clock rate (like ScaledTimer)
     2. **When idle**: Time jumps instantly to the next scheduled event
-    
+
     A driver node monitors the asyncio event loop and advances virtual time
     whenever all tasks are suspended (waiting on sleep_until).
 
@@ -366,47 +366,47 @@ class FastForwardTimer(TimerBase):
 
     def time_ns(self) -> int:
         """Get current virtual time.
-        
+
         Returns the initial virtual time plus wall-clock elapsed time.
         This allows time to flow naturally during task execution.
         """
         elapsed_real = _wall_time_ns() - self._start_real
         return self._start_virtual + elapsed_real
 
-    def driver_node(self) -> "NodeSpec":
+    def driver_node(self) -> NodeSpec:
         """Return a daemon node that drives time advancement.
-        
+
         This node should be included in the graph when using FastForwardTimer.
         It monitors the event loop and advances virtual time when all other
         tasks are blocked on sleep_until().
-        
+
         The node is marked as a daemon, so it will be cancelled when all
         non-daemon nodes complete.
-        
+
         Returns:
             A NodeSpec for the timer driver daemon node.
         """
         from .runtime import NodeSpec
-        
+
         async def _timer_driver() -> None:
             """Daemon node that advances time when loop is idle."""
             loop = asyncio.get_running_loop()
-            
+
             try:
                 while True:
                     # Wait for the event loop to become idle
                     await self._wait_for_idle(loop)
-                    
+
                     # Advance to next event(s) at the same timestamp
                     if self._events:
                         next_time = self._events[0].timestamp
-                        
+
                         # Jump virtual time forward by adjusting the base
                         # This makes time_ns() return next_time immediately
                         current_real = _wall_time_ns()
                         self._start_virtual = next_time
                         self._start_real = current_real
-                        
+
                         # Wake all events at this timestamp
                         while self._events and self._events[0].timestamp == next_time:
                             event = heappop(self._events)
@@ -419,7 +419,7 @@ class FastForwardTimer(TimerBase):
             except asyncio.CancelledError:
                 # Clean exit when daemon is cancelled
                 pass
-        
+
         return NodeSpec(
             node_fn=_timer_driver,
             inputs={},
@@ -432,13 +432,13 @@ class FastForwardTimer(TimerBase):
 
     async def _wait_for_idle(self, loop: asyncio.AbstractEventLoop) -> None:
         """Wait until all other tasks are suspended.
-        
+
         Uses the internal _ready deque to detect when no tasks are
         immediately runnable. The callback re-schedules itself until
         _ready is empty.
         """
         future: asyncio.Future[None] = loop.create_future()
-        
+
         def check_idle() -> None:
             # pylint: disable=protected-access
             # _ready contains callbacks scheduled with call_soon
@@ -450,7 +450,7 @@ class FastForwardTimer(TimerBase):
                 # All tasks suspended - we can advance time
                 if not future.done():
                     future.set_result(None)
-        
+
         loop.call_soon(check_idle)
         await future
 
@@ -466,14 +466,14 @@ class FastForwardTimer(TimerBase):
         """Sleep until virtual time reaches target."""
         if target_ns <= self.time_ns():
             return
-        
+
         # Add event to queue
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
         event = _ScheduledEvent(timestamp=target_ns, seq=self._seq, future=future)
         self._seq += 1
         heappush(self._events, event)
-        
+
         # Wait for driver to advance time to our event
         await future
 

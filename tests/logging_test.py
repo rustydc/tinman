@@ -1,23 +1,22 @@
 """Tests for Python logging integration."""
 
-import asyncio
 import logging
 import time
 from typing import Annotated
 
 import pytest
 
-from tinman import In, Out, FastForwardTimer
-from tinman.runtime import run_nodes
+from tinman import FastForwardTimer, In, Out
 from tinman.logging import (
     LogEntry,
     LogEntryCodec,
     LogHandler,
     create_log_capture_node,
     install_timer_log_factory,
-    uninstall_timer_log_factory,
     timer_log_context,
+    uninstall_timer_log_factory,
 )
+from tinman.runtime import run_nodes
 from tinman.timer import _timer_context
 
 
@@ -35,9 +34,9 @@ class TestLogEntry:
             args=("world",),
             exc_info=None,
         )
-        
+
         entry = LogEntry.from_record(record)
-        
+
         assert entry.name == "test.logger"
         assert entry.level == logging.INFO
         assert entry.message == "Hello world"
@@ -51,8 +50,9 @@ class TestLogEntry:
             raise ValueError("test error")
         except ValueError:
             import sys
+
             exc_info = sys.exc_info()
-        
+
         record = logging.LogRecord(
             name="test.logger",
             level=logging.ERROR,
@@ -62,9 +62,9 @@ class TestLogEntry:
             args=(),
             exc_info=exc_info,
         )
-        
+
         entry = LogEntry.from_record(record)
-        
+
         assert entry.level == logging.ERROR
         assert entry.message == "An error occurred"
         assert entry.exc_text is not None
@@ -80,7 +80,7 @@ class TestLogEntry:
             pathname="/path/file.py",
             lineno=50,
         )
-        
+
         formatted = entry.format()
         assert "WARNING" in formatted
         assert "myapp.module" in formatted
@@ -95,14 +95,14 @@ class TestLogEntry:
             message="Hello",
             node_name="my_producer",
         )
-        
+
         formatted = entry.format("[%(node_name)s] %(levelname)s: %(message)s")
         assert formatted == "[my_producer] INFO: Hello"
 
     def test_from_record_captures_node_name(self):
         """Test that from_record captures the current node name."""
         from tinman.logging import _node_name_context
-        
+
         # Simulate being inside a node
         with _node_name_context("test_node"):
             record = logging.LogRecord(
@@ -114,7 +114,7 @@ class TestLogEntry:
                 args=(),
                 exc_info=None,
             )
-            
+
             entry = LogEntry.from_record(record)
             assert entry.node_name == "test_node"
 
@@ -129,7 +129,7 @@ class TestLogEntry:
             args=(),
             exc_info=None,
         )
-        
+
         entry = LogEntry.from_record(record)
         assert entry.node_name is None
 
@@ -151,10 +151,10 @@ class TestLogEntryCodec:
             exc_text=None,
             node_name="my_node",
         )
-        
+
         encoded = codec.encode(entry)
         decoded = codec.decode(encoded)
-        
+
         assert decoded.timestamp_ns == entry.timestamp_ns
         assert decoded.level == entry.level
         assert decoded.name == entry.name
@@ -179,9 +179,9 @@ class TestLogEntryCodec:
             exc_text=None,
             node_name=None,
         )
-        
+
         decoded = codec.decode(codec.encode(entry))
-        
+
         assert decoded.pathname is None
         assert decoded.func_name is None
         assert decoded.exc_text is None
@@ -197,9 +197,9 @@ class TestLogEntryCodec:
             message="error",
             exc_text="Traceback:\n  ValueError: oops",
         )
-        
+
         decoded = codec.decode(codec.encode(entry))
-        
+
         assert decoded.exc_text == "Traceback:\n  ValueError: oops"
 
     def test_encode_decode_unicode(self):
@@ -211,9 +211,9 @@ class TestLogEntryCodec:
             name="テスト",
             message="Hello 世界! 🎉",
         )
-        
+
         decoded = codec.decode(codec.encode(entry))
-        
+
         assert decoded.name == "テスト"
         assert decoded.message == "Hello 世界! 🎉"
 
@@ -228,19 +228,19 @@ class TestLogHandler:
         logger = logging.getLogger("test_capture")
         logger.addHandler(handler)
         logger.setLevel(logging.DEBUG)
-        
+
         try:
             # Log some messages
             logger.info("Test message 1")
             logger.warning("Test message 2")
-            
+
             # Check queue has entries
             assert handler._queue.qsize() == 2
-            
+
             entry1 = handler._queue.get_nowait()
             assert entry1.message == "Test message 1"
             assert entry1.level == logging.INFO
-            
+
             entry2 = handler._queue.get_nowait()
             assert entry2.message == "Test message 2"
             assert entry2.level == logging.WARNING
@@ -255,13 +255,13 @@ class TestLogHandler:
         logger = logging.getLogger("test_level")
         logger.addHandler(handler)
         logger.setLevel(logging.DEBUG)
-        
+
         try:
             logger.debug("Debug message")
             logger.info("Info message")
             logger.warning("Warning message")
             logger.error("Error message")
-            
+
             # Only WARNING and ERROR should be captured
             assert handler._queue.qsize() == 2
         finally:
@@ -272,9 +272,9 @@ class TestLogHandler:
     async def test_handler_close_signals_node(self):
         """Test that close() signals the node to stop."""
         handler = LogHandler(channel="test_logs")
-        
+
         handler.close()
-        
+
         # Should have None in queue to signal stop
         item = handler._queue.get_nowait()
         assert item is None
@@ -287,26 +287,26 @@ class TestLogCaptureNode:
     async def test_log_capture_in_graph(self):
         """Test log capture node in a full graph."""
         captured: list[LogEntry] = []
-        
+
         handler = LogHandler(channel="app_logs")
         logger = logging.getLogger("test_graph")
         logger.addHandler(handler)
         logger.setLevel(logging.DEBUG)
-        
+
         async def producer(output: Annotated[Out[str], "messages"]):
             for i in range(3):
                 logger.info(f"Producing message {i}")
                 await output.publish(f"msg-{i}")
             # Close handler when producer is done
             handler.close()
-        
+
         async def log_consumer(logs: Annotated[In[LogEntry], "app_logs"]):
             async for entry in logs:
                 captured.append(entry)
-        
+
         try:
             await run_nodes([producer, handler.node, log_consumer])
-            
+
             assert len(captured) == 3
             assert captured[0].message == "Producing message 0"
             assert captured[1].message == "Producing message 1"
@@ -322,14 +322,14 @@ class TestLogCaptureNode:
             level=logging.WARNING,
             logger="test_factory",
         )
-        
+
         logger = logging.getLogger("test_factory")
         logger.setLevel(logging.DEBUG)
-        
+
         try:
             logger.info("Should not capture")
             logger.warning("Should capture")
-            
+
             assert handler._queue.qsize() == 1
             entry = handler._queue.get_nowait()
             assert entry.message == "Should capture"
@@ -350,25 +350,24 @@ class TestTimerLogFactory:
     def test_logger_uses_timer_time(self):
         """Test that logger calls use the timer's time."""
         timer = FastForwardTimer(start_time=10_000_000_000)  # 10 seconds in ns
-        
+
         # Create a handler that captures records
         captured_records: list[logging.LogRecord] = []
-        
+
         class CapturingHandler(logging.Handler):
             def emit(self, record):
                 captured_records.append(record)
-        
+
         logger = logging.getLogger("test_timer_basic")
         logger.setLevel(logging.DEBUG)
         handler = CapturingHandler()
         logger.addHandler(handler)
-        
+
         try:
             # Set timer context AND install log factory
-            with _timer_context(timer):
-                with timer_log_context():
-                    logger.info("Message at virtual time 10s")
-            
+            with _timer_context(timer), timer_log_context():
+                logger.info("Message at virtual time 10s")
+
             assert len(captured_records) == 1
             # created should be 10.0 seconds (with small tolerance for wall-clock advancement)
             assert abs(captured_records[0].created - 10.0) < 0.01  # Within 10ms
@@ -378,23 +377,22 @@ class TestTimerLogFactory:
     def test_logger_uses_timer_time_with_fractional(self):
         """Test timer time with fractional seconds."""
         timer = FastForwardTimer(start_time=12_345_678_901)  # ~12.3 seconds
-        
+
         captured_records: list[logging.LogRecord] = []
-        
+
         class CapturingHandler(logging.Handler):
             def emit(self, record):
                 captured_records.append(record)
-        
+
         logger = logging.getLogger("test_timer_fractional")
         logger.setLevel(logging.DEBUG)
         handler = CapturingHandler()
         logger.addHandler(handler)
-        
+
         try:
-            with _timer_context(timer):
-                with timer_log_context():
-                    logger.info("test")
-            
+            with _timer_context(timer), timer_log_context():
+                logger.info("test")
+
             # Should be approximately 12.345678901 seconds
             assert abs(captured_records[0].created - 12.345678901) < 0.0001
         finally:
@@ -403,22 +401,22 @@ class TestTimerLogFactory:
     def test_context_manager(self):
         """Test timer_log_context context manager."""
         timer = FastForwardTimer(start_time=20_000_000_000)
-        
+
         captured_records: list[logging.LogRecord] = []
-        
+
         class CapturingHandler(logging.Handler):
             def emit(self, record):
                 captured_records.append(record)
-        
+
         logger = logging.getLogger("test_timer_context")
         logger.setLevel(logging.DEBUG)
         handler = CapturingHandler()
         logger.addHandler(handler)
-        
+
         try:
             with _timer_context(timer), timer_log_context():
                 logger.info("test")
-            
+
             assert abs(captured_records[0].created - 20.0) < 0.01  # Within 10ms
         finally:
             logger.removeHandler(handler)
@@ -426,67 +424,69 @@ class TestTimerLogFactory:
     def test_context_manager_restores_on_exception(self):
         """Test that context manager restores factory on exception."""
         timer = FastForwardTimer(start_time=1_000_000_000)
-        
+
         with pytest.raises(ValueError), _timer_context(timer), timer_log_context():
             raise ValueError("test error")
-        
+
         # If we get here, factory was properly restored (no crash)
 
     def test_log_entry_from_logger_preserves_timer_time(self):
         """Test that LogEntry.from_record preserves timer timestamps from logger."""
         timer = FastForwardTimer(start_time=42_000_000_000)  # 42 seconds
-        
+
         captured_entries: list[LogEntry] = []
-        
+
         class CapturingHandler(logging.Handler):
             def emit(self, record):
                 captured_entries.append(LogEntry.from_record(record))
-        
+
         logger = logging.getLogger("test_timer_entry")
         logger.setLevel(logging.DEBUG)
         handler = CapturingHandler()
         logger.addHandler(handler)
-        
+
         try:
             with _timer_context(timer), timer_log_context():
                 logger.warning("warning message")
-            
+
             # Should be 42 seconds in nanoseconds (with small tolerance)
-            assert abs(captured_entries[0].timestamp_ns - 42_000_000_000) < 10_000_000  # Within 10ms
+            assert (
+                abs(captured_entries[0].timestamp_ns - 42_000_000_000) < 10_000_000
+            )  # Within 10ms
         finally:
             logger.removeHandler(handler)
 
     def test_multiple_log_calls_use_current_timer_time(self):
         """Test that advancing the clock affects subsequent log timestamps."""
         timer = FastForwardTimer(start_time=0)
-        
+
         captured_records: list[logging.LogRecord] = []
-        
+
         class CapturingHandler(logging.Handler):
             def emit(self, record):
                 captured_records.append(record)
-        
+
         logger = logging.getLogger("test_timer_advance")
         logger.setLevel(logging.DEBUG)
         handler = CapturingHandler()
         logger.addHandler(handler)
-        
+
         try:
             with _timer_context(timer), timer_log_context():
                 logger.info("At time 0")  # t=0
-                
+
                 # Manually advance timer (simulating what playback does)
                 # Reset the base times to advance the clock
                 timer._start_virtual = 5_000_000_000  # 5 seconds
                 timer._start_real = time.time_ns()
-                
+
                 logger.info("At time 5")  # t=5s
-                
+
                 timer._start_virtual = 10_000_000_000  # 10 seconds
                 timer._start_real = time.time_ns()
-                
+
                 logger.info("At time 10")  # t=10s
-            
+
             assert len(captured_records) == 3
             assert abs(captured_records[0].created - 0.0) < 0.01  # Within 10ms
             assert abs(captured_records[1].created - 5.0) < 0.01  # Within 10ms

@@ -18,7 +18,7 @@ Key functions:
 Example:
     >>> from tinman import Graph
     >>> from tinman.playback import with_playback
-    >>> 
+    >>>
     >>> graph = Graph.of(consumer)
     >>> graph = with_playback(Path("logs"))(graph)
     >>> await graph.run()
@@ -45,23 +45,23 @@ def _make_playback_node(
     end_ts: int | None,
 ) -> NodeSpec:
     """Create a playback producer node for a channel.
-    
+
     The node reads from the log file, waits until the message's timestamp
     using timer.sleep_until(), then publishes. This works with both
     ScaledTimer (real-time/scaled playback) and FastForwardTimer (fast-forward).
-    
+
     Args:
         channel_name: Name of the channel to produce.
         codec: Codec for the channel (used for graph metadata).
         reader: Async generator yielding (timestamp, item) from ObLogReader.
         start_ts: Skip records before this timestamp (nanoseconds).
         end_ts: Stop after this timestamp (nanoseconds).
-    
+
     Returns:
         NodeSpec for the playback producer node.
     """
     from . import timer as timer_module
-    
+
     async def playback_producer(
         out: Annotated[Out, channel_name, codec],
     ) -> None:
@@ -70,17 +70,17 @@ def _make_playback_node(
             # Check end boundary
             if end_ts is not None and timestamp > end_ts:
                 break
-            
+
             # Skip records before start boundary
             if start_ts is not None and timestamp < start_ts:
                 continue
-            
+
             # Wait until the message's timestamp
             await timer_module.sleep_until(timestamp)
-            
+
             # Publish the message with its original recorded timestamp
             await out.publish(item, timestamp_ns=timestamp)
-    
+
     # Create NodeSpec with the output channel
     return NodeSpec(
         node_fn=playback_producer,
@@ -94,30 +94,30 @@ def _make_playback_node(
 
 
 async def create_playback_graph(
-    graph: "Graph",
+    graph: Graph,
     playback_dir: Path,
-    speed: float = float('inf'),
+    speed: float = float("inf"),
     start_offset: float | None = None,
     end_offset: float | None = None,
-) -> "Graph":
+) -> Graph:
     """Configure a graph for playback from recorded logs.
 
     This function analyzes the graph to find which channels are needed,
     checks which channels are missing (not produced by any node), and creates
     playback producer nodes to provide those channels from recorded logs.
-    
+
     Playback producer nodes are regular async nodes that:
     1. Read (timestamp, message) from the log file
     2. Call timer.sleep_until(timestamp) to wait for the right time
     3. Publish the message to a standard Out[T] channel
-    
+
     Consumers receive data through standard In[T] channels - they don't know
     or care that the data comes from playback.
 
     Args:
         graph: The graph to configure for playback.
         playback_dir: Directory containing .blog log files.
-        speed: Playback speed multiplier (1.0 = real-time, 2.0 = 2x speed, 
+        speed: Playback speed multiplier (1.0 = real-time, 2.0 = 2x speed,
                float('inf') = fast-forward as fast as possible).
         start_offset: Start playback at this offset (in seconds) from the
                       first timestamp in the log. None means start from beginning.
@@ -137,7 +137,7 @@ async def create_playback_graph(
         ...     speed=float('inf'),
         ... )
         >>> await graph.run()
-        
+
         >>> # Play only 10s to 30s interval
         >>> graph = await create_playback_graph(
         ...     Graph.of(consumer),
@@ -174,9 +174,7 @@ async def create_playback_graph(
                 if ts is not None and (first_timestamp is None or ts < first_timestamp):
                     first_timestamp = ts
             except FileNotFoundError:
-                raise FileNotFoundError(
-                    f"No log file for channel '{channel}' in {playback_dir}"
-                )
+                raise FileNotFoundError(f"No log file for channel '{channel}' in {playback_dir}")
 
         # Calculate absolute start/end timestamps from offsets
         start_ts: int | None = None
@@ -196,13 +194,13 @@ async def create_playback_graph(
 
     # Create new graph with playback nodes prepended
     new_specs = playback_nodes + list(graph.specs)
-    
+
     # Create timer based on speed
     effective_start = first_timestamp
     if first_timestamp is not None and start_offset is not None:
         effective_start = first_timestamp + int(start_offset * 1e9)
-    
-    if speed == float('inf'):
+
+    if speed == float("inf"):
         timer = FastForwardTimer(start_time=effective_start or 0)
         # Add the timer's driver as a daemon node
         new_specs.append(timer.driver_node())
@@ -215,54 +213,58 @@ async def create_playback_graph(
 
 def with_playback(
     playback_dir: Path,
-    speed: float = float('inf'),
+    speed: float = float("inf"),
     start_offset: float | None = None,
     end_offset: float | None = None,
-) -> Callable[["Graph"], "Graph"]:
+) -> Callable[[Graph], Graph]:
     """Inject playback for missing inputs.
-    
+
     This is a convenience wrapper around create_playback_graph() that can be
     used synchronously before entering an async context.
-    
+
     Analyzes the graph to find which channels are needed but not produced,
     then creates PlaybackIn channels to provide those from recorded logs.
-    
+
     Note: This uses asyncio.run() internally, so it cannot be called from
     within an existing async event loop. If you're already in an async
     context, use create_playback_graph() directly.
-    
+
     Args:
         playback_dir: Directory containing .blog log files.
         speed: Playback speed multiplier:
                - float('inf') (default): Fast-forward (deterministic, ASAP)
                - 1.0: Realtime (respects original timestamps)
                - 2.0: Double speed
-        start_offset: Start playback at this offset (in seconds) from the 
+        start_offset: Start playback at this offset (in seconds) from the
                       beginning of the log. None means start from beginning.
         end_offset: End playback at this offset (in seconds) from the beginning
                     of the log. None means play to the end.
-        
+
     Returns:
         A transform function that adds playback to a graph.
-        
+
     Example:
         >>> graph = Graph.of(consumer)
         >>> graph = with_playback(Path("logs"))(graph)
         >>> await graph.run()
-        
+
         >>> # Play only the interval from 10s to 30s
         >>> graph = with_playback(Path("logs"), start_offset=10, end_offset=30)(graph)
     """
-    def transform(g: "Graph") -> "Graph":
+
+    def transform(g: Graph) -> Graph:
         # Run async playback graph creation synchronously
         # This is safe because we're not yet in an event loop
         configured = asyncio.run(
             create_playback_graph(
-                g, playback_dir, speed=speed,
-                start_offset=start_offset, end_offset=end_offset,
+                g,
+                playback_dir,
+                speed=speed,
+                start_offset=start_offset,
+                end_offset=end_offset,
             )
         )
-        
+
         return configured
-    
+
     return transform

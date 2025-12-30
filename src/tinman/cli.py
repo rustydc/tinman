@@ -22,12 +22,11 @@ from typing import Annotated
 import cyclopts
 
 from .graphviz import graph_to_dot
-from .runtime import Graph
+from .logging import with_log_capture
+from .oblog import enable_pickle_codec
 from .playback import with_playback
 from .recording import with_recording
-from .runtime import NodeSpec
-from .oblog import enable_pickle_codec
-from .logging import with_log_capture
+from .runtime import Graph, NodeSpec
 from .stats import with_stats
 
 app = cyclopts.App(
@@ -51,19 +50,16 @@ def _get_default_log_dir() -> Path:
 
 def _cleanup_old_log_dirs() -> None:
     """Remove old log directories, keeping only the most recent MAX_LOG_DIRS - 1.
-    
+
     This is called before creating a new directory, so we keep 4 old ones
     plus the new one = 5 total.
     """
     if not DEFAULT_LOG_BASE.exists():
         return
-    
+
     # Get all directories sorted by name (which is timestamp, so oldest first)
-    dirs = sorted(
-        [d for d in DEFAULT_LOG_BASE.iterdir() if d.is_dir()],
-        key=lambda d: d.name
-    )
-    
+    dirs = sorted([d for d in DEFAULT_LOG_BASE.iterdir() if d.is_dir()], key=lambda d: d.name)
+
     # Remove all but the most recent (MAX_LOG_DIRS - 1)
     dirs_to_remove = dirs[: -(MAX_LOG_DIRS - 1)] if len(dirs) >= MAX_LOG_DIRS else []
     for d in dirs_to_remove:
@@ -74,11 +70,9 @@ def _get_latest_log_dir() -> Path | None:
     """Get the most recent log directory under ~/.tinman/logs/."""
     if not DEFAULT_LOG_BASE.exists():
         return None
-    
+
     dirs = sorted(
-        [d for d in DEFAULT_LOG_BASE.iterdir() if d.is_dir()],
-        key=lambda d: d.name,
-        reverse=True
+        [d for d in DEFAULT_LOG_BASE.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True
     )
     return dirs[0] if dirs else None
 
@@ -93,6 +87,7 @@ def _resolve_attr(obj: object, name: str) -> object:
 def _is_no_arg_callable(obj: object) -> bool:
     """Check if obj is a callable that takes no required arguments."""
     import inspect
+
     if not callable(obj):
         return False
     try:
@@ -114,6 +109,7 @@ def _is_no_arg_callable(obj: object) -> bool:
 def _is_node(obj: object) -> bool:
     """Check if obj looks like a node (async function or has node-like signature)."""
     import inspect
+
     # Async functions are definitely nodes
     if inspect.iscoroutinefunction(obj):
         return True
@@ -150,7 +146,7 @@ def load_nodes(specs: tuple[str, ...]) -> list[Callable | NodeSpec]:
 
         >>> load_nodes(("myapp:graph",))  # 'graph' is a list
         [<function node1>, <function node2>, ...]
-        
+
         >>> load_nodes(("myapp:create_detector",))  # factory function
         [<function detector>]  # result of create_detector()
     """
@@ -159,16 +155,12 @@ def load_nodes(specs: tuple[str, ...]) -> list[Callable | NodeSpec]:
     for spec in specs:
         module_path, _, names = spec.partition(":")
         if not names:
-            raise ValueError(
-                f"Missing node names in '{spec}', expected 'module:name1,name2'"
-            )
+            raise ValueError(f"Missing node names in '{spec}', expected 'module:name1,name2'")
 
         try:
             module = importlib.import_module(module_path)
         except ModuleNotFoundError as e:
-            raise ModuleNotFoundError(
-                f"Could not import module '{module_path}': {e}"
-            ) from e
+            raise ModuleNotFoundError(f"Could not import module '{module_path}': {e}") from e
 
         for name in names.split(","):
             name = name.strip()
@@ -178,9 +170,7 @@ def load_nodes(specs: tuple[str, ...]) -> list[Callable | NodeSpec]:
             try:
                 obj = _resolve_attr(module, name)
             except AttributeError as e:
-                raise AttributeError(
-                    f"Module '{module_path}' has no attribute '{name}'"
-                ) from e
+                raise AttributeError(f"Module '{module_path}' has no attribute '{name}'") from e
 
             # If it's already a list, extend
             if isinstance(obj, list):
@@ -269,7 +259,7 @@ def run(
     """
     if pickle:
         enable_pickle_codec()
-    
+
     # Determine log directory
     if no_log:
         effective_log_dir = None
@@ -279,17 +269,17 @@ def run(
         # Default: ~/.tinman/logs/TIMESTAMP/
         _cleanup_old_log_dirs()
         effective_log_dir = _get_default_log_dir()
-    
+
     node_list = load_nodes(nodes)
-    
+
     # Build graph from user nodes
     g = Graph.of(*node_list)
-    
+
     level = getattr(logging, log_level.upper(), logging.INFO)
     # Set root logger level to allow log capture at the specified level
     if capture_logs:
         logging.getLogger().setLevel(level)
-    
+
     # Apply transforms in order
     # 1. Log capture (must be first so other nodes can log)
     if capture_logs:
@@ -298,52 +288,58 @@ def run(
             level=level,
             print_logs=True,
         )(g)
-    
+
     # 2. Stats
     if stats or timeline is not None:
         g = with_stats(timeline_svg=timeline)(g)
-    
+
     # 3. Recording (must be last to capture all channels)
     if effective_log_dir is not None:
         g = with_recording(effective_log_dir)(g)
-    
+
     # If --graph specified, output DOT
     if graph is not None:
         graph.write_text(graph_to_dot(g))
-    
+
     asyncio.run(g.run())
 
 
 def _parse_duration(value: str) -> float:
     """Parse a duration string like '10s', '5m', '1.5h' into seconds.
-    
+
     Supported suffixes:
         s, sec, secs, second, seconds - seconds
-        m, min, mins, minute, minutes - minutes  
+        m, min, mins, minute, minutes - minutes
         h, hr, hrs, hour, hours - hours
-        
+
     If no suffix, assumes seconds.
     """
     value = value.strip().lower()
-    
+
     # Try parsing as a plain number first
     try:
         return float(value)
     except ValueError:
         pass
-    
+
     # Parse with suffix
     import re
-    match = re.match(r'^([0-9.]+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$', value)
+
+    match = re.match(
+        r"^([0-9.]+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$",
+        value,
+    )
     if not match:
-        raise ValueError(f"Invalid duration format: '{value}'. Use formats like '10s', '5m', '1.5h', or just a number for seconds.")
-    
+        raise ValueError(
+            f"Invalid duration format: '{value}'. Use formats like '10s', '5m', '1.5h', or just a number for seconds."
+        )
+
     num = float(match.group(1))
     unit = match.group(2)
-    
-    if unit.startswith('h'):
+
+    if unit.startswith("h"):
         return num * 3600
-    elif unit.startswith('m'):
+    elif unit.startswith("m"):
         return num * 60
     else:  # seconds
         return num
@@ -419,9 +415,12 @@ def playback(
     if from_ is None:
         from_ = _get_latest_log_dir()
         if from_ is None:
-            print("Error: No log directory specified and no logs found in ~/.tinman/logs/", file=sys.stderr)
+            print(
+                "Error: No log directory specified and no logs found in ~/.tinman/logs/",
+                file=sys.stderr,
+            )
             sys.exit(1)
-    
+
     # Parse start/end intervals
     start_offset: float | None = None
     end_offset: float | None = None
@@ -437,22 +436,22 @@ def playback(
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-    
+
     if pickle:
         enable_pickle_codec()
     node_list = load_nodes(nodes)
-    
+
     # Build graph from user nodes
     g = Graph.of(*node_list)
-    
+
     # Check if logs channel will exist (from capture or recorded)
     has_recorded_logs = (from_ / f"{log_channel}.blog").exists()
-    
+
     level = getattr(logging, log_level.upper(), logging.INFO)
     # Set root logger level to allow log capture at the specified level
     if capture_logs:
         logging.getLogger().setLevel(level)
-    
+
     # Apply transforms in order
     # 1. Log capture (if enabled)
     if capture_logs:
@@ -464,16 +463,17 @@ def playback(
     elif has_recorded_logs:
         # Not capturing, but we have recorded logs - add a printer for them
         from .logging import create_log_printer
+
         g = Graph(list(g.specs) + [create_log_printer(log_channel, subsystem="logging")], g.timer)
-    
+
     # 2. Stats
     if stats or timeline is not None:
         g = with_stats(timeline_svg=timeline)(g)
-    
+
     # 3. Recording if log_dir specified
     if log_dir is not None:
         g = with_recording(log_dir)(g)
-    
+
     # 4. Playback transform (should be applied last, prepends playback nodes)
     g = with_playback(
         from_,
@@ -481,20 +481,21 @@ def playback(
         start_offset=start_offset,
         end_offset=end_offset,
     )(g)
-    
+
     # If --graph specified, output DOT
     if graph is not None:
         graph.write_text(graph_to_dot(g))
-    
+
     # Run
     asyncio.run(g.run())
+
 
 @app.command
 def logs(
     *,
     from_: Annotated[Path | None, cyclopts.Parameter(name=["--from", "-f"])] = None,
     channel: str = "logs",
-    speed: float = float('inf'),
+    speed: float = float("inf"),
     node: str | None = None,
     level: str = "DEBUG",
 ) -> None:
@@ -530,18 +531,22 @@ def logs(
     if from_ is None:
         from_ = _get_latest_log_dir()
         if from_ is None:
-            print("Error: No log directory specified and no logs found in ~/.tinman/logs/", file=sys.stderr)
+            print(
+                "Error: No log directory specified and no logs found in ~/.tinman/logs/",
+                file=sys.stderr,
+            )
             sys.exit(1)
-    
+
     log_file = from_ / f"{channel}.blog"
     if not log_file.exists():
         print(f"No log file found: {log_file}", file=sys.stderr)
         sys.exit(1)
-    
+
     min_level = getattr(logging, level.upper(), logging.DEBUG)
-    
+
     # Use playback with a filtered log printer
     from .logging import create_log_printer
+
     g = Graph.of(create_log_printer(channel, node_filter=node, min_level=min_level))
     g = with_playback(from_, speed=speed)(g)
     asyncio.run(g.run())
@@ -609,13 +614,16 @@ def serve(
     try:
         from .web import WebSocketServer
     except ImportError:
-        print("Error: WebSocket support requires 'websockets' and 'msgpack' packages.", file=sys.stderr)
+        print(
+            "Error: WebSocket support requires 'websockets' and 'msgpack' packages.",
+            file=sys.stderr,
+        )
         print("Install with: pip install 'tinman[web]'", file=sys.stderr)
         sys.exit(1)
-    
+
     if pickle:
         enable_pickle_codec()
-    
+
     # Determine log directory
     if no_log:
         effective_log_dir = None
@@ -624,16 +632,16 @@ def serve(
     else:
         _cleanup_old_log_dirs()
         effective_log_dir = _get_default_log_dir()
-    
+
     node_list = load_nodes(nodes)
-    
+
     # Build graph from user nodes
     g = Graph.of(*node_list)
-    
+
     level = getattr(logging, log_level.upper(), logging.INFO)
     if capture_logs:
         logging.getLogger().setLevel(level)
-    
+
     # Apply transforms in order
     if capture_logs:
         g = with_log_capture(
@@ -641,40 +649,40 @@ def serve(
             level=level,
             print_logs=True,
         )(g)
-    
+
     if stats or timeline is not None:
         g = with_stats(timeline_svg=timeline)(g)
-    
+
     if effective_log_dir is not None:
         g = with_recording(effective_log_dir)(g)
-    
+
     if graph is not None:
         graph.write_text(graph_to_dot(g))
-    
+
     # Print viewer URL
     viewer_path = Path(__file__).parent / "static" / "viewer.html"
     if viewer_path.exists():
         print(f"Open viewer: file://{viewer_path}")
-    
+
     async def run_with_server():
         nonlocal g
         # Create and start WebSocket server
         server = WebSocketServer(host=host, port=port)
         await server.start()
-        
+
         # Add server node to graph
         g = Graph(list(g.specs) + [server.as_node()], g.timer)
-        
+
         if wait:
             print("⏳ Waiting for WebSocket client to subscribe...")
             await server.wait_for_subscription()
             print("✅ Client subscribed! Starting graph...")
-        
+
         try:
             await g.run()
         finally:
             await server.stop()
-    
+
     asyncio.run(run_with_server())
 
 
@@ -706,14 +714,17 @@ def stats(
     if from_ is None:
         from_ = _get_latest_log_dir()
         if from_ is None:
-            print("Error: No log directory specified and no logs found in ~/.tinman/logs/", file=sys.stderr)
+            print(
+                "Error: No log directory specified and no logs found in ~/.tinman/logs/",
+                file=sys.stderr,
+            )
             sys.exit(1)
-    
+
     from .stats import run_stats
-    
+
     if pickle:
         enable_pickle_codec()
-    
+
     asyncio.run(run_stats(from_))
 
 

@@ -5,7 +5,7 @@ It handles channel wiring, subscription management, and concurrent execution.
 
 Example:
     >>> from tinman import Graph
-    >>> 
+    >>>
     >>> graph = Graph.of(producer, transformer, consumer)
     >>> await graph.run()
 
@@ -36,8 +36,7 @@ from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from .oblog import Codec, PickleCodec
 from .pubsub import In, Out
-from .timer import Timer, ScaledTimer, _timer_context
-
+from .timer import ScaledTimer, Timer, _timer_context
 
 # Default timeout for graceful shutdown before force-cancelling
 DEFAULT_SHUTDOWN_TIMEOUT = 5.0
@@ -78,11 +77,11 @@ class NodeSpec:
 
 def daemon[F: Callable](node_fn: F) -> F:
     """Mark a node function as a daemon.
-    
+
     Daemon nodes are cancelled when all non-daemon nodes complete.
     Use this for auxiliary nodes like log consumers that should not
     block shutdown.
-    
+
     Example:
         >>> @daemon
         ... async def log_printer(logs: Annotated[In[LogEntry], "logs"]):
@@ -95,7 +94,7 @@ def daemon[F: Callable](node_fn: F) -> F:
 
 class _ChannelRuntime[T]:
     """Internal runtime channel linking publishers and subscribers.
-    
+
     Each channel has one publisher (Out) and zero or more subscribers (In).
     The runtime creates these and manages their lifecycle.
     """
@@ -197,7 +196,7 @@ def _parse_node_signature(
             else:
                 raise ValueError(
                     f"Input parameter '{param_name}' must be Annotated[In[T], \"channel\"] "
-                    f"or Annotated[In[T], \"channel\", queue_size]"
+                    f'or Annotated[In[T], "channel", queue_size]'
                 )
             inputs[param_name] = (channel_name, queue_size)
 
@@ -258,9 +257,9 @@ def get_node_specs(nodes: Sequence[Callable | NodeSpec]) -> list[NodeSpec]:
         else:
             # Parse callable
             inputs, outputs, all_channels_param = _parse_node_signature(node)
-            is_daemon = getattr(node, '_tinman_daemon', False)
+            is_daemon = getattr(node, "_tinman_daemon", False)
             specs.append(NodeSpec(node, inputs, outputs, all_channels_param, is_daemon))
-    
+
     # Assign unique names to all specs
     _assign_unique_names(specs)
     return specs
@@ -268,17 +267,17 @@ def get_node_specs(nodes: Sequence[Callable | NodeSpec]) -> list[NodeSpec]:
 
 def _assign_unique_names(specs: list[NodeSpec]) -> None:
     """Assign unique names to specs that don't have one.
-    
+
     Names are derived from the function name. If multiple specs have the same
     derived name, they are disambiguated with _1, _2, etc. suffixes.
-    
+
     Args:
         specs: List of NodeSpec objects to assign names to (modified in place).
     """
     # First pass: collect base names and count occurrences
     base_name_counts: dict[str, int] = {}
     base_names: list[str] = []
-    
+
     for spec in specs:
         if spec.name is not None:
             # User-provided name - use as-is
@@ -288,14 +287,14 @@ def _assign_unique_names(specs: list[NodeSpec]) -> None:
             base_name = spec.node_fn.__name__
         base_names.append(base_name)
         base_name_counts[base_name] = base_name_counts.get(base_name, 0) + 1
-    
+
     # Second pass: assign unique names
     # Track how many of each base name we've seen so far
     base_name_seen: dict[str, int] = {}
-    
+
     for i, spec in enumerate(specs):
         base_name = base_names[i]
-        
+
         if base_name_counts[base_name] == 1:
             # Unique name, no suffix needed
             spec.name = base_name
@@ -362,45 +361,46 @@ def validate_nodes(
 @dataclass
 class Graph:
     """A node graph for concurrent execution.
-    
+
     Graph is the primary way to compose and run tinman pipelines. Create a graph
     with `Graph.of()`, optionally transform it (e.g., add recording/playback),
     then call `await graph.run()`.
-    
+
     Attributes:
         specs: List of NodeSpec objects describing the graph nodes.
         timer: Timer for playback modes (None for live/real-time execution).
-    
+
     Example:
         >>> from tinman import Graph
-        >>> 
+        >>>
         >>> # Create and run a pipeline
         >>> graph = Graph.of(producer, transformer, consumer)
         >>> await graph.run()
-        >>> 
+        >>>
         >>> # Add nodes via transforms
         >>> graph = Graph.of(producer, consumer)
         >>> graph = Graph.of(*graph.specs, recording_node)
     """
+
     specs: list[NodeSpec]
     timer: Timer | None = None
-    
+
     @classmethod
-    def of(cls, *nodes: Callable[..., Awaitable[Any]] | NodeSpec) -> "Graph":
+    def of(cls, *nodes: Callable[..., Awaitable[Any]] | NodeSpec) -> Graph:
         """Create a graph from node functions or NodeSpecs.
-        
+
         Parses node signatures to extract channel information and validates
         that all nodes are async callables.
-        
+
         Args:
             *nodes: Node functions or NodeSpec objects.
-            
+
         Returns:
             A new Graph with populated specs.
-            
+
         Raises:
             TypeError: If any node is not an async callable.
-            
+
         Example:
             >>> graph = Graph.of(producer, transformer, consumer)
             >>> graph = Graph.of(*existing_graph.specs, new_node)
@@ -418,12 +418,12 @@ class Graph:
                     f"{node} must be an async function or method. "
                     f"If using a class, pass instance.run not the instance itself."
                 )
-        
+
         # Parse signatures and assign names
         specs = get_node_specs(list(nodes))
-        
+
         return cls(specs)
-    
+
     @property
     def channel_names(self) -> set[str]:
         """All output channel names in the graph."""
@@ -432,34 +432,34 @@ class Graph:
             for _param, (channel_name, _codec) in spec.outputs.items():
                 names.add(channel_name)
         return names
-    
+
     async def run(
         self,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
         install_signal_handlers: bool = True,
     ) -> None:
         """Execute the graph.
-        
+
         Runs all nodes concurrently until completion. Handles signal-based
         shutdown (SIGINT/SIGTERM) gracefully.
-        
+
         Shutdown behavior:
         - SIGINT/SIGTERM: All nodes are cancelled gracefully, then returns normally
         - Natural completion: When all non-daemon nodes complete, daemons are cancelled
         - Any node raises: All nodes are cancelled, exception propagates
         - External cancellation: CancelledError propagates after cleanup
-        
+
         Args:
             shutdown_timeout: Seconds to wait for graceful shutdown before force-cancelling.
                    Default is 5.0 seconds.
             install_signal_handlers: If True, install SIGINT/SIGTERM handlers for graceful
                    shutdown. Set to False when running in contexts that manage their own
                    signals (e.g., pytest, nested event loops). Default is True.
-        
+
         Raises:
             ValueError: If channel configuration is invalid (e.g., missing input producers).
             asyncio.CancelledError: If the caller cancels the run task.
-        
+
         Example:
             >>> await graph.run()
             >>> # In tests (no signal handlers)
@@ -480,7 +480,7 @@ async def _run_graph(
     install_signal_handlers: bool = True,
 ) -> None:
     """Internal implementation of graph execution.
-    
+
     This is the core execution engine that wires together nodes based on
     their channel specs, then executes them concurrently.
     """
@@ -490,13 +490,19 @@ async def _run_graph(
 
     # Validate the graph structure
     validate_nodes(specs)
-    
+
     # Build node info dictionary
     # (name, inputs, outputs, all_channels_param, kwargs)
     node_info: dict[Callable, tuple[str, dict, dict, str | None, dict[str, Any]]] = {}
     for spec in specs:
         assert spec.name is not None  # Guaranteed by get_node_specs via _assign_unique_names
-        node_info[spec.node_fn] = (spec.name, spec.inputs, spec.outputs, spec.all_channels_param, {})
+        node_info[spec.node_fn] = (
+            spec.name,
+            spec.inputs,
+            spec.outputs,
+            spec.all_channels_param,
+            {},
+        )
 
     # Build runtime channels for all node outputs
     runtime_channels: dict[str, _ChannelRuntime] = {}
@@ -554,7 +560,7 @@ async def _run_graph(
 
     # Set up signal handlers if requested
     loop = asyncio.get_running_loop()
-    
+
     def handle_signal() -> None:
         """Handle shutdown signals by triggering graceful shutdown."""
         if not shutdown_event.is_set():
@@ -574,21 +580,18 @@ async def _run_graph(
         """Wait for tasks to complete, but respond to shutdown signal."""
         if not tasks:
             return
-            
+
         # Create a task that completes when shutdown is signaled
         shutdown_waiter = asyncio.create_task(shutdown_event.wait())
-        
+
         try:
             # Wait for either all tasks to complete OR shutdown signal
             task_set = set(tasks)
             task_set.add(shutdown_waiter)
-            
+
             while task_set - {shutdown_waiter}:  # While there are real tasks
-                done, pending = await asyncio.wait(
-                    task_set,
-                    return_when=asyncio.FIRST_COMPLETED
-                )
-                
+                done, pending = await asyncio.wait(task_set, return_when=asyncio.FIRST_COMPLETED)
+
                 # Check if shutdown was signaled
                 if shutdown_waiter in done:
                     # Cancel all remaining tasks
@@ -599,11 +602,11 @@ async def _run_graph(
                     if pending - {shutdown_waiter}:
                         await asyncio.wait(pending - {shutdown_waiter}, timeout=shutdown_timeout)
                     return
-                
+
                 # Remove completed tasks
                 task_set = pending
                 task_set.add(shutdown_waiter)  # Keep the shutdown waiter
-                
+
                 # Check for exceptions in done tasks
                 for task in done:
                     if task is not shutdown_waiter and task.exception() is not None:
@@ -643,15 +646,15 @@ async def _run_graph(
             # Wait briefly for daemons to complete naturally (they should finish
             # quickly once their inputs close)
             done, pending = await asyncio.wait(daemon_tasks, timeout=0.1)
-            
+
             # Cancel any still running
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-                
+
         # Signal-based shutdown is a clean exit - just return normally
-            
+
     except asyncio.CancelledError:
         # External cancellation (caller cancelled the task) - cancel all and re-raise
         shutdown_event.set()
@@ -687,7 +690,7 @@ async def run_nodes(
     """Run a graph of nodes, wiring their channels and executing them concurrently.
 
     DEPRECATED: Use Graph.of(*nodes).run() instead.
-    
+
     This function is kept for backward compatibility. New code should use:
         graph = Graph.of(producer, consumer)
         await graph.run()

@@ -5,12 +5,13 @@ import time
 from typing import Annotated
 
 import pytest
-from .test_utils import StringCodec, make_consumer_node, make_producer_node, make_transform_node
 
-from tinman import In, Out, ObLogReader, get_node_specs, Graph
-from tinman.runtime import run_nodes, NodeSpec
-from tinman.recording import create_recording_node
+from tinman import Graph, In, ObLogReader, Out
 from tinman.playback import create_playback_graph
+from tinman.recording import create_recording_node
+from tinman.runtime import run_nodes
+
+from .test_utils import StringCodec, make_consumer_node, make_producer_node, make_transform_node
 
 
 class TestRun:
@@ -99,17 +100,17 @@ class TestRun:
         async def monitor_all(channels: dict[str, In]) -> None:
             """Node that monitors all channels."""
             # Initialize lists for each channel
-            for name in channels.keys():
+            for name in channels:
                 received_dict[name] = []
-            
+
             async def collect_from_channel(name: str, inp: In):
                 async for msg in inp:
                     received_dict[name].append(msg)
-            
+
             async with asyncio.TaskGroup() as tg:
                 for channel_name, input_channel in channels.items():
                     tg.create_task(collect_from_channel(channel_name, input_channel))
-        
+
         await run_nodes([producer_a, producer_b, monitor_all])
 
         # make_producer_node creates channels named "{name}_output"
@@ -123,36 +124,38 @@ class TestLoggingNode:
         """Test that create_recording_node creates a working logging node."""
         messages = ["log1", "log2", "log3"]
         producer = make_producer_node("test", messages)
-        
+
         # Create and run with logging node - codecs extracted automatically
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Verify log file was created
         log_file = tmp_path / "test_output.blog"
         assert log_file.exists()
-        
+
         # Read back and verify (no context manager needed for reader)
         reader = ObLogReader(tmp_path)
         received = []
         async for _, msg in reader.read_channel("test_output"):
             received.append(msg)
-        
+
         assert received == messages
-    
+
     @pytest.mark.asyncio
     async def test_logging_node_with_filter(self, tmp_path):
         """Test that logging node respects channel filter."""
         messages_a = ["a1", "a2"]
         messages_b = ["b1", "b2"]
-        
+
         producer_a = make_producer_node("channel_a", messages_a)
         producer_b = make_producer_node("channel_b", messages_b)
-        
+
         # Create logger that only logs channel_a
-        logger = create_recording_node(tmp_path, [producer_a, producer_b], channel_filter={"channel_a_output"})
+        logger = create_recording_node(
+            tmp_path, [producer_a, producer_b], channel_filter={"channel_a_output"}
+        )
         await run_nodes([producer_a, producer_b, logger])
-        
+
         # Verify only channel_a was logged
         assert (tmp_path / "channel_a_output.blog").exists()
         assert not (tmp_path / "channel_b_output.blog").exists()
@@ -189,9 +192,7 @@ class TestPlayback:
                     break
 
         # Use create_playback_graph - returns a configured Graph
-        graph = await create_playback_graph(
-            Graph.of(live_consumer), tmp_path, speed=float('inf')
-        )
+        graph = await create_playback_graph(Graph.of(live_consumer), tmp_path, speed=float("inf"))
         await graph.run()
 
         assert received == messages
@@ -214,85 +215,84 @@ class TestPlaybackNode:
         """Test that we can read codec metadata from a log file."""
         messages = ["test1", "test2"]
         producer = make_producer_node("test", messages)
-        
+
         # Log data
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Now read the codec back (no context manager needed for reader)
         reader = ObLogReader(tmp_path)
         codec = await reader.read_codec("test_output")
-        
+
         # Verify it's the right type
         assert isinstance(codec, StringCodec)
-    
+
     @pytest.mark.asyncio
     async def test_create_playback_graph(self, tmp_path):
         """Test that create_playback_graph returns a configured Graph."""
         # First, record some data
         messages = ["play1", "play2", "play3"]
         producer = make_producer_node("recorded", messages)
-        
+
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Now create a consumer that expects "recorded_output" channel
         received = []
-        
+
         async def consumer(inp: Annotated[In[str], "recorded_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
-        
+
         # Create playback graph - returns a configured Graph
-        graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=float('inf')
-        )
-        
+        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
+
         # Verify playback nodes were added (playback_recorded_output)
         node_names = [spec.name for spec in graph.specs]
         assert any(name and "playback_recorded_output" in name for name in node_names)
         # Verify timer was set up
         assert graph.timer is not None
-        
+
         # Run and verify
         await graph.run()
         assert received == messages
-    
+
     @pytest.mark.asyncio
     async def test_playback_with_speed_control(self, tmp_path):
         """Test that playback respects speed parameter."""
         # Record data with some delay
         messages = ["msg1", "msg2"]
         producer = make_producer_node("timed", messages)
-        
+
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Play back at 2x speed - should be roughly twice as fast
         received = []
         timestamps = []
-        
+
         async def consumer(inp: Annotated[In[str], "timed_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
                 timestamps.append(time.time())
-        
+
         graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
-        
+
         start = time.time()
         await graph.run()
         duration = time.time() - start
-        
+
         assert received == messages
         # At 2x speed, should complete quickly (allowing some overhead)
         assert duration < 1.0  # Should be very fast at 2x
-    
+
     @pytest.mark.asyncio
     async def test_playback_missing_log_raises(self, tmp_path):
         """Test that playback raises if log file doesn't exist."""
+
         async def consumer(inp: Annotated[In[str], "nonexistent"]) -> None:
             pass
-        
+
         with pytest.raises(FileNotFoundError, match="No log file for channel"):
             await create_playback_graph(Graph.of(consumer), tmp_path)
 
@@ -304,25 +304,25 @@ class TestConvenienceFunctions:
         messages = ["log1", "log2", "log3"]
         producer = make_producer_node("test", messages)
         consumer, received = make_consumer_node("test_output", len(messages))
-        
+
         # Run with recording node
         recorder = create_recording_node(tmp_path, [producer, consumer])
         await run_nodes([producer, consumer, recorder])
-        
+
         assert received == messages
-        
+
         # Verify log file was created
         log_file = tmp_path / "test_output.blog"
         assert log_file.exists()
-        
+
         # Read back and verify (no context manager needed for reader)
         reader = ObLogReader(tmp_path)
         logged = []
         async for _, msg in reader.read_channel("test_output"):
             logged.append(msg)
-        
+
         assert logged == messages
-    
+
     @pytest.mark.asyncio
     async def test_playback_from_recorded(self, tmp_path):
         """Test playback using create_playback_graph."""
@@ -331,21 +331,19 @@ class TestConvenienceFunctions:
         producer = make_producer_node("recorded", messages)
         recorder = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, recorder])
-        
+
         # Now playback
         received = []
-        
+
         async def consumer(inp: Annotated[In[str], "recorded_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
-        
-        graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=float('inf')
-        )
+
+        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
         await graph.run()
-        
+
         assert received == messages
-    
+
     @pytest.mark.asyncio
     async def test_playback_with_speed(self, tmp_path):
         """Test that playback respects speed parameter."""
@@ -362,10 +360,8 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=2.0
-        )
-        
+        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
+
         start = time.time()
         await graph.run()
         duration = time.time() - start
@@ -395,9 +391,7 @@ class TestConvenienceFunctions:
                 events.append(f"msg:{msg}@{timer_module.time_ns()}")
 
         # Fast-forward playback
-        graph = await create_playback_graph(
-            Graph.of(timed_consumer), tmp_path, speed=float('inf')
-        )
+        graph = await create_playback_graph(Graph.of(timed_consumer), tmp_path, speed=float("inf"))
         await graph.run()
 
         assert len(events) == 3
@@ -431,9 +425,9 @@ class TestConvenienceFunctions:
 
         # Fast-forward should complete quickly despite sleep calls
         graph = await create_playback_graph(
-            Graph.of(sleeping_consumer), tmp_path, speed=float('inf')
+            Graph.of(sleeping_consumer), tmp_path, speed=float("inf")
         )
-        
+
         start = time.time()
         await graph.run()
         duration = time.time() - start
@@ -452,43 +446,44 @@ class TestConvenienceFunctions:
         consumer, received = make_consumer_node("test_output", len(messages))
 
         graph = await create_playback_graph(
-            Graph.of(producer, consumer), tmp_path, speed=float('inf')
+            Graph.of(producer, consumer), tmp_path, speed=float("inf")
         )
-        
+
         await graph.run()
         assert received == messages
 
     @pytest.mark.asyncio
     async def test_playback_with_start_offset(self, tmp_path):
         """Test that start_offset skips records before the offset."""
-        import time as time_module
-        
+
         # Record messages with artificial delays to spread timestamps
         messages = ["msg0", "msg1", "msg2", "msg3", "msg4"]
-        
+
         async def producer(
             output: Annotated[Out[str], "timed_output", StringCodec()],
         ):
             for msg in messages:
                 await output.publish(msg)
                 await asyncio.sleep(0.01)  # 10ms between messages
-        
+
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Play back with start_offset=0.025s (should skip first 2-3 messages)
         received = []
-        
+
         async def consumer(inp: Annotated[In[str], "timed_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
-        
+
         graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=float('inf'),
+            Graph.of(consumer),
+            tmp_path,
+            speed=float("inf"),
             start_offset=0.025,
         )
         await graph.run()
-        
+
         # Should have skipped some messages
         assert len(received) < len(messages)
         # The remaining messages should be from later in the sequence
@@ -499,30 +494,32 @@ class TestConvenienceFunctions:
         """Test that end_offset stops playback at the offset."""
         # Record messages with artificial delays
         messages = ["msg0", "msg1", "msg2", "msg3", "msg4"]
-        
+
         async def producer(
             output: Annotated[Out[str], "timed_output", StringCodec()],
         ):
             for msg in messages:
                 await output.publish(msg)
                 await asyncio.sleep(0.01)  # 10ms between messages
-        
+
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Play back with end_offset=0.025s (should stop after first 2-3 messages)
         received = []
-        
+
         async def consumer(inp: Annotated[In[str], "timed_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
-        
+
         graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=float('inf'),
+            Graph.of(consumer),
+            tmp_path,
+            speed=float("inf"),
             end_offset=0.025,
         )
         await graph.run()
-        
+
         # Should have stopped early
         assert len(received) < len(messages)
         # First message should be there
@@ -533,31 +530,33 @@ class TestConvenienceFunctions:
         """Test that both start and end offsets define a window."""
         # Record messages with delays
         messages = ["msg0", "msg1", "msg2", "msg3", "msg4"]
-        
+
         async def producer(
             output: Annotated[Out[str], "timed_output", StringCodec()],
         ):
             for msg in messages:
                 await output.publish(msg)
                 await asyncio.sleep(0.02)  # 20ms between messages
-        
+
         logger = create_recording_node(tmp_path, [producer])
         await run_nodes([producer, logger])
-        
+
         # Play back from 0.025s to 0.065s (should get middle messages)
         received = []
-        
+
         async def consumer(inp: Annotated[In[str], "timed_output"]) -> None:
             async for msg in inp:
                 received.append(msg)
-        
+
         graph = await create_playback_graph(
-            Graph.of(consumer), tmp_path, speed=float('inf'),
+            Graph.of(consumer),
+            tmp_path,
+            speed=float("inf"),
             start_offset=0.025,
             end_offset=0.065,
         )
         await graph.run()
-        
+
         # Should have only messages from the middle
         assert len(received) > 0
         assert len(received) < len(messages)

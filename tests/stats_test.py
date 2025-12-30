@@ -15,7 +15,7 @@ class TestChannelStats:
         """First message sets first_time_ns."""
         stats = ChannelStats(name="test")
         stats.record_message(1_000_000_000)
-        
+
         assert stats.count == 1
         assert stats.first_time_ns == 1_000_000_000
         assert stats.last_time_ns == 1_000_000_000
@@ -26,7 +26,7 @@ class TestChannelStats:
         stats.record_message(1_000_000_000)
         stats.record_message(2_000_000_000)
         stats.record_message(3_000_000_000)
-        
+
         assert stats.count == 3
         assert stats.first_time_ns == 1_000_000_000
         assert stats.last_time_ns == 3_000_000_000
@@ -36,7 +36,7 @@ class TestChannelStats:
         stats = ChannelStats(name="test")
         stats.record_message(1_000_000_000)  # 1 second
         stats.record_message(3_000_000_000)  # 3 seconds
-        
+
         assert stats.duration_seconds == 2.0
 
     def test_duration_seconds_no_messages(self):
@@ -50,7 +50,7 @@ class TestChannelStats:
         # 11 messages over 1 second = 10 Hz (10 intervals)
         for i in range(11):
             stats.record_message(i * 100_000_000)  # 0.1 second intervals
-        
+
         assert stats.hz == pytest.approx(10.0)
 
     def test_hz_single_message(self):
@@ -67,7 +67,7 @@ class TestStatsCollector:
         """Recording creates new channel stats."""
         collector = StatsCollector()
         collector.record("test", 1_000_000_000)
-        
+
         assert "test" in collector.channels
         assert collector.channels["test"].count == 1
 
@@ -76,7 +76,7 @@ class TestStatsCollector:
         collector = StatsCollector()
         collector.record("test", 1_000_000_000)
         collector.record("test", 2_000_000_000)
-        
+
         assert collector.channels["test"].count == 2
 
     def test_record_global_timestamps(self):
@@ -85,7 +85,7 @@ class TestStatsCollector:
         collector.record("ch1", 1_000_000_000)
         collector.record("ch2", 2_000_000_000)
         collector.record("ch1", 3_000_000_000)
-        
+
         assert collector.first_recorded_ns == 1_000_000_000
         assert collector.last_recorded_ns == 3_000_000_000
         assert collector.recorded_duration_seconds == 2.0
@@ -95,7 +95,7 @@ class TestStatsCollector:
         collector = StatsCollector()
         collector.record("ch1", 1_000_000_000, real_time_ns=100_000_000)
         collector.record("ch2", 2_000_000_000, real_time_ns=200_000_000)
-        
+
         assert collector.first_real_ns == 100_000_000
         assert collector.last_real_ns == 200_000_000
         assert collector.real_duration_seconds == 0.1
@@ -106,7 +106,7 @@ class TestStatsCollector:
         # 10 seconds of recorded time, 1 second of real time = 10x speed
         collector.record("ch1", 0, real_time_ns=0)
         collector.record("ch1", 10_000_000_000, real_time_ns=1_000_000_000)
-        
+
         assert collector.speed_multiple == pytest.approx(10.0)
 
     def test_speed_multiple_no_real_time(self):
@@ -114,7 +114,7 @@ class TestStatsCollector:
         collector = StatsCollector()
         collector.record("ch1", 0)
         collector.record("ch1", 10_000_000_000)
-        
+
         assert collector.speed_multiple is None
 
     def test_print_stats_empty(self):
@@ -130,11 +130,11 @@ class TestStatsCollector:
         collector.record("camera", 0)
         collector.record("camera", 100_000_000)
         collector.record("lidar", 0)
-        
+
         output = io.StringIO()
         collector.print_stats(file=output)
         result = output.getvalue()
-        
+
         assert "Channel" in result
         assert "Count" in result
         assert "Hz" in result
@@ -147,11 +147,11 @@ class TestStatsCollector:
         # 10 seconds recorded, 1 second real = 10x speed
         collector.record("test", 0, real_time_ns=0)
         collector.record("test", 10_000_000_000, real_time_ns=1_000_000_000)
-        
+
         output = io.StringIO()
         collector.print_stats(file=output)
         result = output.getvalue()
-        
+
         assert "10.00x" in result
         assert "1.0000s" in result
 
@@ -159,10 +159,10 @@ class TestStatsCollector:
         """print_stats writes to specified file."""
         collector = StatsCollector()
         collector.record("test", 0)
-        
+
         output = io.StringIO()
         collector.print_stats(file=output)
-        
+
         assert "test" in output.getvalue()
 
 
@@ -172,9 +172,9 @@ class TestCreateStatsNode:
     def test_creates_node_spec(self):
         """Returns a NodeSpec with correct configuration."""
         from tinman.runtime import NodeSpec
-        
+
         node = create_stats_node()
-        
+
         assert isinstance(node, NodeSpec)
         assert node.all_channels_param == "channels"
         assert node.daemon is True
@@ -193,7 +193,7 @@ class TestRunStats:
         """Reports no files when directory is empty."""
         output = io.StringIO()
         await run_stats(tmp_path, output=output)
-        
+
         assert "No log files found" in output.getvalue()
 
     @pytest.mark.asyncio
@@ -201,18 +201,18 @@ class TestRunStats:
         """Reads and reports stats from log files."""
         from tinman import ObLogWriter
         from tinman.codecs import StringCodec
-        
+
         # Create a test log
         async with ObLogWriter(tmp_path) as oblog:
             write = oblog.get_writer("test_channel", StringCodec())
             write("message1")
             write("message2")
             write("message3")
-        
+
         # Run stats
         output = io.StringIO()
         await run_stats(tmp_path, output=output)
-        
+
         result = output.getvalue()
         assert "test_channel" in result
         assert "3" in result  # count

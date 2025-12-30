@@ -23,9 +23,8 @@ import asyncio
 from typing import Annotated
 
 from tinman import In, Out
-from tinman.codecs import Image, ImageCodec
 from tinman import timer as timer_module
-
+from tinman.codecs import Image, ImageCodec
 
 # =============================================================================
 # Sensor Node
@@ -80,8 +79,7 @@ class WebcamSensor:
             import cv2
         except ImportError:
             raise ImportError(
-                "OpenCV is required for webcam capture. "
-                "Install with: pip install opencv-python"
+                "OpenCV is required for webcam capture. Install with: pip install opencv-python"
             )
 
         cap = cv2.VideoCapture(self.device_id)
@@ -101,11 +99,7 @@ class WebcamSensor:
         try:
             seq = 0
             start_time = timer_module.time_ns()
-            end_time = (
-                start_time + int(self.duration * 1_000_000_000)
-                if self.duration
-                else None
-            )
+            end_time = start_time + int(self.duration * 1_000_000_000) if self.duration else None
 
             print(f"📷 Webcam started (device={self.device_id}, fps={self.fps})")
 
@@ -149,22 +143,19 @@ async def frame_display(
     input: Annotated[In[Image], "camera"],
 ) -> None:
     """Display frames in a window using pyglet (faster than OpenCV).
-    
+
     Uses pyglet with vsync=False for maximum frame rate during playback.
     """
     try:
         import pyglet
         from pyglet import gl
     except ImportError:
-        raise ImportError(
-            "Pyglet is required for display. "
-            "Install with: pip install pyglet"
-        )
+        raise ImportError("Pyglet is required for display. Install with: pip install pyglet")
 
     print("🖥️  Display started")
     frame_count = 0
     loop = asyncio.get_running_loop()
-    
+
     # Will create window sized to first frame
     window = None
 
@@ -176,35 +167,33 @@ async def frame_display(
 
     async for frame in input:
         # Offload color conversion to thread pool
-        rgb_bytes, width, height = await loop.run_in_executor(
-            None, prepare_frame, frame.data
-        )
-        
+        rgb_bytes, width, height = await loop.run_in_executor(None, prepare_frame, frame.data)
+
         # Create window sized to first frame (accounting for HiDPI)
         if window is None:
             # Get pixel ratio from a temporary window
             temp = pyglet.window.Window(visible=False)
             pixel_ratio = temp.get_pixel_ratio()
             temp.close()
-            
+
             # Create window at frame size in screen points
             win_width = int(width / pixel_ratio)
             win_height = int(height / pixel_ratio)
             window = pyglet.window.Window(win_width, win_height, vsync=False, caption="Webcam")
-        
+
         # Create texture and draw
-        image_data = pyglet.image.ImageData(width, height, 'RGB', rgb_bytes)
+        image_data = pyglet.image.ImageData(width, height, "RGB", rgb_bytes)
         texture = image_data.get_texture()
-        
+
         # Draw scaled to window size
         window.clear()
-        
+
         # Scale texture to fill window (accounts for HiDPI)
         texture.blit(0, 0, width=window.width, height=window.height)
-        
+
         window.flip()
         window.dispatch_events()
-        
+
         frame_count += 1
 
     if window:

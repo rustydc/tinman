@@ -301,8 +301,20 @@ class ScaledTimer(TimerBase):
         if speed <= 0:
             raise ValueError(f"Speed must be positive, got {speed}")
         self._speed = speed
+        self._initial_start_time = start_time
         self._start_real = _wall_time_ns()
         self._start_virtual = start_time if start_time is not None else self._start_real
+
+    def reset(self) -> None:
+        """Reset timer state for a new run.
+
+        Called at the start of each graph execution to ensure playback
+        starts from the beginning.
+        """
+        self._start_real = _wall_time_ns()
+        self._start_virtual = (
+            self._initial_start_time if self._initial_start_time is not None else self._start_real
+        )
 
     def time_ns(self) -> int:
         """Get current virtual time based on scaled elapsed real time."""
@@ -359,10 +371,23 @@ class FastForwardTimer(TimerBase):
     """
 
     def __init__(self, start_time: int = 0):
+        self._initial_start_time = start_time
         self._start_virtual = start_time
         self._start_real = _wall_time_ns()
         self._events: list[_ScheduledEvent] = []
         self._seq: int = 0
+
+    def reset(self) -> None:
+        """Reset timer state for a new run.
+
+        Called at the start of each graph execution to ensure playback
+        starts from the beginning. Clears any pending events and resets
+        virtual time to the initial start time.
+        """
+        self._start_virtual = self._initial_start_time
+        self._start_real = _wall_time_ns()
+        self._events.clear()
+        self._seq = 0
 
     def time_ns(self) -> int:
         """Get current virtual time.
@@ -390,6 +415,8 @@ class FastForwardTimer(TimerBase):
 
         async def _timer_driver() -> None:
             """Daemon node that advances time when loop is idle."""
+            # Note: Timer is reset by _run_graph() before any nodes start
+
             loop = asyncio.get_running_loop()
 
             try:
@@ -436,10 +463,16 @@ class FastForwardTimer(TimerBase):
         Uses the internal _ready deque to detect when no tasks are
         immediately runnable. The callback re-schedules itself until
         _ready is empty.
+
+        The early-exit check on `future.done()` prevents stale callbacks
+        from previous runs (which may still be in _ready) from interfering.
         """
         future: asyncio.Future[None] = loop.create_future()
 
         def check_idle() -> None:
+            # Check if this callback is stale (future already completed/cancelled)
+            if future.done():
+                return
             # pylint: disable=protected-access
             # _ready contains callbacks scheduled with call_soon
             # When it's empty (aside from our check), all tasks are suspended
@@ -448,8 +481,7 @@ class FastForwardTimer(TimerBase):
                 loop.call_soon(check_idle)
             else:
                 # All tasks suspended - we can advance time
-                if not future.done():
-                    future.set_result(None)
+                future.set_result(None)
 
         loop.call_soon(check_idle)
         await future

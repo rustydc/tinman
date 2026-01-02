@@ -40,7 +40,7 @@ from .timer import FastForwardTimer, ScaledTimer
 def _make_playback_node(
     channel_name: str,
     codec: Codec,
-    reader: AsyncGenerator[tuple[int, Any], None],
+    reader_factory: Callable[[], AsyncGenerator[tuple[int, Any], None]],
     start_ts: int | None,
     end_ts: int | None,
 ) -> NodeSpec:
@@ -53,7 +53,9 @@ def _make_playback_node(
     Args:
         channel_name: Name of the channel to produce.
         codec: Codec for the channel (used for graph metadata).
-        reader: Async generator yielding (timestamp, item) from ObLogReader.
+        reader_factory: Callable that creates a fresh async generator
+            yielding (timestamp, item) from ObLogReader. Called each time
+            the node runs to allow re-running playback.
         start_ts: Skip records before this timestamp (nanoseconds).
         end_ts: Stop after this timestamp (nanoseconds).
 
@@ -66,6 +68,8 @@ def _make_playback_node(
         out: Annotated[Out, channel_name, codec],
     ) -> None:
         """Replay recorded messages with proper timing."""
+        # Create fresh reader each time the node runs
+        reader = reader_factory()
         async for timestamp, item in reader:
             # Check end boundary
             if end_ts is not None and timestamp > end_ts:
@@ -174,7 +178,9 @@ async def create_playback_graph(
                 if ts is not None and (first_timestamp is None or ts < first_timestamp):
                     first_timestamp = ts
             except FileNotFoundError:
-                raise FileNotFoundError(f"No log file for channel '{channel}' in {playback_dir}")
+                raise FileNotFoundError(
+                    f"No log file for channel '{channel}' in {playback_dir}"
+                ) from None
 
         # Calculate absolute start/end timestamps from offsets
         start_ts: int | None = None
@@ -188,8 +194,13 @@ async def create_playback_graph(
         # Create playback producer nodes for each missing channel
         for channel in missing_channels:
             codec = await oblog.read_codec(channel)
-            reader = oblog.read_channel(channel)
-            node = _make_playback_node(channel, codec, reader, start_ts, end_ts)
+
+            # Create a factory that produces fresh readers for re-runnable playback
+            def make_reader_factory(ch: str) -> Callable[[], AsyncGenerator[tuple[int, Any], None]]:
+                return lambda: oblog.read_channel(ch)
+
+            reader_factory = make_reader_factory(channel)
+            node = _make_playback_node(channel, codec, reader_factory, start_ts, end_ts)
             playback_nodes.append(node)
 
     # Create new graph with playback nodes prepended

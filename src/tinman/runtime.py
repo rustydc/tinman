@@ -488,6 +488,10 @@ async def _run_graph(
     if timer is None:
         timer = ScaledTimer()
 
+    # Reset timer state for re-runnable graphs (e.g., playback)
+    if hasattr(timer, "reset"):
+        timer.reset()
+
     # Validate the graph structure
     validate_nodes(specs)
 

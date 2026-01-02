@@ -558,6 +558,8 @@ def serve(
     *,
     host: str = "localhost",
     port: int = 8765,
+    from_: Annotated[Path | None, cyclopts.Parameter(name=["--from", "-f"])] = None,
+    speed: float = 1.0,
     log_dir: Path | None = None,
     no_log: bool = False,
     pickle: bool = False,
@@ -571,7 +573,8 @@ def serve(
     """Serve a node graph via WebSocket with run/stop control.
 
     Starts a WebSocket server that accepts commands to run/stop the graph
-    and streams channel data to subscribed clients.
+    and streams channel data to subscribed clients. Optionally replay
+    recorded data with --from.
 
     Parameters
     ----------
@@ -581,6 +584,10 @@ def serve(
         Host to bind the WebSocket server to. Default: localhost.
     port
         Port for the WebSocket server. Default: 8765.
+    from_
+        Directory containing recorded log files to replay.
+    speed
+        Playback speed multiplier when using --from. Default: 1.0 (realtime).
     log_dir
         Directory to log all output channels. Default: ~/.tinman/logs/TIMESTAMP/
     no_log
@@ -605,6 +612,7 @@ def serve(
     $ tinman serve myapp.nodes:producer,consumer
     $ tinman serve myapp:nodes --port 9000
     $ tinman serve myapp:nodes --host 0.0.0.0 --port 8080  # allow external connections
+    $ tinman serve examples.l2_decoder:l2_decoder --from lidar-cap  # replay with web viewer
     """
     try:
         from .web import GraphController
@@ -619,8 +627,8 @@ def serve(
     if pickle:
         enable_pickle_codec()
 
-    # Determine log directory
-    if no_log:
+    # Determine log directory (disable if replaying)
+    if no_log or from_ is not None:
         effective_log_dir = None
     elif log_dir is not None:
         effective_log_dir = log_dir
@@ -651,13 +659,26 @@ def serve(
     if effective_log_dir is not None:
         g = with_recording(effective_log_dir)(g)
 
+    # Apply playback transform if --from is specified
+    if from_ is not None:
+        g = with_playback(from_, speed=speed)(g)
+
     if graph is not None:
         graph.write_text(graph_to_dot(g))
 
-    # Print viewer URL
-    viewer_path = Path(__file__).parent / "static" / "viewer.html"
+    # Print viewer URLs
+    static_dir = Path(__file__).parent / "static"
+    viewer_path = static_dir / "viewer.html"
+    pointcloud_viewer_path = static_dir / "pointcloud_viewer.html"
+
     if viewer_path.exists():
-        print(f"Open viewer: file://{viewer_path}")
+        print(f"📺 Channel viewer: file://{viewer_path}")
+
+    # Suggest pointcloud viewer if relevant channels exist
+    if pointcloud_viewer_path.exists():
+        channel_names = g.channel_names
+        if "pointclouds" in channel_names or "lidar" in channel_names:
+            print(f"🔮 Point cloud viewer: file://{pointcloud_viewer_path}")
 
     controller = GraphController(g, host=host, port=port)
     asyncio.run(controller.serve_forever())

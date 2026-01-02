@@ -329,7 +329,7 @@ class LogHandler(logging.Handler):
                     break
 
             # Re-attach to logger if previously detached
-            if handler._attached_logger is None and hasattr(handler, '_original_logger_arg'):
+            if handler._attached_logger is None and hasattr(handler, "_original_logger_arg"):
                 handler.attach_to(handler._original_logger_arg)
 
             # Install timer log factory for virtual timestamps

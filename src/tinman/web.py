@@ -10,12 +10,12 @@ Protocol:
         {"stop": true}                        # Stop graph execution
         {"subscribe": ["channel1", "channel2"]}  # Subscribe to channels
         {"unsubscribe": ["channel1"]}         # Unsubscribe from channels
-    
+
     Server -> Client (JSON text frames):
         {"channels": ["ch1", ...], "status": "idle"}  # Sent on connect
         {"status": "idle"|"running"|"stopped", "error": "..."}  # State updates
         {"subscribed": [...], "channels": [...]}  # Subscription confirmation
-    
+
     Server -> Client (binary frames):
         MessagePack-encoded data:
         {
@@ -27,11 +27,11 @@ Protocol:
 Usage:
     from tinman import Graph
     from tinman.web import GraphController
-    
+
     graph = Graph.of(producer, transformer, consumer)
     controller = GraphController(graph, port=8765)
     await controller.serve_forever()
-    
+
     # Client controls execution:
     # ws.send(JSON.stringify({subscribe: ['pointclouds']}));
     # ws.send(JSON.stringify({run: true}));
@@ -69,14 +69,14 @@ ControllerState = Literal["idle", "running", "stopped"]
 
 class GraphController:
     """WebSocket server that controls a Graph's lifecycle.
-    
+
     Takes ownership of a Graph and manages its execution via WebSocket commands.
     Clients can query channels (before running), start/stop execution, subscribe
     to data streams, and re-run after stopping.
-    
+
     State machine:
         IDLE -> (run) -> RUNNING -> (stop/complete/error) -> STOPPED -> (run) -> ...
-    
+
     Example:
         >>> graph = Graph.of(producer, consumer)
         >>> controller = GraphController(graph, port=8765)
@@ -91,7 +91,7 @@ class GraphController:
         max_queue_size: int = 100,
     ):
         """Initialize the graph controller.
-        
+
         Args:
             graph: The Graph to control.
             host: Host to bind to (default: localhost).
@@ -133,8 +133,7 @@ class GraphController:
             import websockets
         except ImportError:
             raise ImportError(
-                "websockets package not installed. "
-                "Install with: pip install 'tinman[web]'"
+                "websockets package not installed. Install with: pip install 'tinman[web]'"
             )
 
         self._server = await websockets.serve(
@@ -185,6 +184,7 @@ class GraphController:
             pass
 
         try:
+
             async def sender() -> None:
                 while True:
                     msg = await client.queue.get()
@@ -233,10 +233,13 @@ class GraphController:
         if "subscribe" in cmd:
             valid = set(cmd["subscribe"]) & set(self._channel_names)
             client.subscriptions |= valid
-            await self._send(client, {
-                "subscribed": list(client.subscriptions),
-                "channels": self._channel_names,
-            })
+            await self._send(
+                client,
+                {
+                    "subscribed": list(client.subscriptions),
+                    "channels": self._channel_names,
+                },
+            )
 
         if "unsubscribe" in cmd:
             client.subscriptions -= set(cmd["unsubscribe"])

@@ -1,0 +1,394 @@
+"""LIO map management using LiKD-tree.
+
+Provides incremental map building with voxel downsampling and
+vectorized batch plane estimation.
+"""
+
+from __future__ import annotations
+
+from threading import Lock
+
+import likd_tree  # noqa: F401 (used in __init__)
+import numpy as np
+from numpy.typing import NDArray
+
+
+def _batch_inv_3x3_np(A: NDArray) -> NDArray:
+    """Compute batched inverse of 3x3 matrices using explicit formula.
+
+    Faster than np.linalg.solve for small batches of tiny matrices.
+
+    Args:
+        A: [M, 3, 3] batch of matrices
+
+    Returns:
+        [M, 3, 3] batch of inverse matrices
+    """
+    # Extract elements
+    a, b, c = A[:, 0, 0], A[:, 0, 1], A[:, 0, 2]
+    d, e, f = A[:, 1, 0], A[:, 1, 1], A[:, 1, 2]
+    g, h, i = A[:, 2, 0], A[:, 2, 1], A[:, 2, 2]
+
+    # Determinant
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+    # Cofactors (transposed for adjugate)
+    c00 = e * i - f * h
+    c01 = -(d * i - f * g)
+    c02 = d * h - e * g
+    c10 = -(b * i - c * h)
+    c11 = a * i - c * g
+    c12 = -(a * h - b * g)
+    c20 = b * f - c * e
+    c21 = -(a * f - c * d)
+    c22 = a * e - b * d
+
+    inv_det = 1.0 / (det + 1e-10)
+
+    result = np.empty_like(A)
+    result[:, 0, 0] = c00 * inv_det
+    result[:, 0, 1] = c10 * inv_det
+    result[:, 0, 2] = c20 * inv_det
+    result[:, 1, 0] = c01 * inv_det
+    result[:, 1, 1] = c11 * inv_det
+    result[:, 1, 2] = c21 * inv_det
+    result[:, 2, 0] = c02 * inv_det
+    result[:, 2, 1] = c12 * inv_det
+    result[:, 2, 2] = c22 * inv_det
+
+    return result
+
+
+class LioMap:
+    """Incremental map using LiKD-tree with vectorized plane estimation.
+
+    Features:
+    - Voxel grid downsampling to control map density
+    - Thread-safe map updates
+    - Batch k-NN queries (C++ accelerated)
+    - Vectorized plane estimation (NumPy batched ops)
+    """
+
+    def __init__(
+        self,
+        voxel_size: float = 0.5,
+        k_neighbors: int = 5,
+        plane_threshold: float = 0.1,  # Tightened from 0.1 to reject noisy planes (glass, etc)
+        max_dist: float = 2.2,  # Point-LIO uses sqrt(5) ≈ 2.24m
+    ):
+        """Initialize LIO map.
+
+        Args:
+            voxel_size: Voxel grid size for downsampling (meters)
+            k_neighbors: Number of neighbors for plane estimation (Point-LIO uses 5)
+            plane_threshold: Max point-to-plane residual in meters (Point-LIO uses 0.1)
+            max_dist: Maximum furthest neighbor distance (Point-LIO uses sqrt(5)≈2.236)
+        """
+        self.tree = likd_tree.KDTree()
+        self.voxel_size = voxel_size
+        self.k_neighbors = k_neighbors
+        self.plane_threshold = plane_threshold
+        self.max_dist = max_dist
+
+        # Store points for plane estimation (likd-tree doesn't store points)
+        self._points: NDArray[np.float32] | None = None
+        self._lock = Lock()
+
+        self._initialized = False
+
+    def initialize(self, points_world: NDArray[np.float32]) -> int:
+        """Initialize map with first point cloud.
+
+        Args:
+            points_world: Points in world frame [N, 3]
+
+        Returns:
+            Number of points added to map
+        """
+        downsampled = self._voxel_downsample(points_world)
+
+        with self._lock:
+            self.tree.build(downsampled)
+            self._points = downsampled.copy()
+            self._initialized = True
+
+        return len(downsampled)
+
+    @property
+    def initialized(self) -> bool:
+        """Check if map is initialized."""
+        return self._initialized
+
+    def size(self) -> int:
+        """Return number of points in map."""
+        return self.tree.size()
+
+    def get_all_points(self) -> NDArray[np.float32] | None:
+        """Get all points in map.
+
+        Returns:
+            [N, 3] array of all map points, or None if not initialized
+        """
+        with self._lock:
+            if self._points is None:
+                return None
+            return self._points.copy()
+
+    def find_correspondences_batch(
+        self,
+        points_world: NDArray[np.float32],
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int32]]:
+        """Find plane correspondences for multiple points (vectorized).
+
+        This is the main entry point for LiDAR updates. Uses batch k-NN
+        query followed by vectorized plane estimation - no Python loops.
+
+        Args:
+            points_world: Query points in world frame [N, 3]
+
+        Returns:
+            Tuple of:
+            - normals: Plane normals [M, 3] for valid correspondences
+            - distances: Plane distances [M] (n·p + d = 0)
+            - indices: Original point indices [M] that have valid planes
+        """
+        empty_result = (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros(0, dtype=np.float32),
+            np.zeros(0, dtype=np.int32),
+        )
+
+        if not self._initialized or self.tree.size() < self.k_neighbors:
+            return empty_result
+
+        n_points = len(points_world)
+        if n_points == 0:
+            return empty_result
+
+        # Batch k-NN query (C++ accelerated)
+        with self._lock:
+            dists, knn_indices = self.tree.k_nearest_neighbors(
+                points_world.astype(np.float32), self.k_neighbors
+            )
+            map_points = self._points
+            if map_points is None:
+                return empty_result
+
+        # Filter by max distance (using furthest neighbor)
+        valid_dist_mask = dists[:, -1] < self.max_dist
+        valid_indices = np.where(valid_dist_mask)[0]
+
+        if len(valid_indices) == 0:
+            return empty_result
+
+        # Gather neighbor points for all valid queries: [M, k, 3]
+        valid_knn_indices = knn_indices[valid_indices]  # [M, k]
+        neighbor_points = map_points[valid_knn_indices]  # [M, k, 3]
+        query_points = points_world[valid_indices]  # [M, 3]
+
+        # Vectorized plane estimation
+        normals, plane_dists, plane_valid = self._estimate_planes_batch(
+            neighbor_points, query_points
+        )
+
+        if not np.any(plane_valid):
+            return empty_result
+
+        # Filter to valid planes
+        final_normals = normals[plane_valid]
+        final_dists = plane_dists[plane_valid]
+        final_indices = valid_indices[plane_valid].astype(np.int32)
+
+        return final_normals, final_dists, final_indices
+
+    def _estimate_planes_batch(
+        self,
+        neighbor_points: NDArray[np.float32],
+        query_points: NDArray[np.float32],
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]]:
+        """Vectorized plane estimation using custom 3x3 inverse.
+
+        Solves least-squares plane fitting using explicit 3x3 matrix inverse
+        which is faster than np.linalg.solve for small batches.
+        Uses Point-LIO's formulation: n·p = -1 for all neighbors.
+
+        Args:
+            neighbor_points: [M, k, 3] neighbor points for each query
+            query_points: [M, 3] the query points
+
+        Returns:
+            Tuple of:
+            - normals: [M, 3] plane normals (may be invalid)
+            - distances: [M] plane distances
+            - valid: [M] boolean mask of valid planes
+        """
+        # Solve Ax = b using normal equations: x = (A^T A)^-1 @ A^T b
+        # A^T @ A: [M, 3, k] @ [M, k, 3] = [M, 3, 3]
+        AtA = np.einsum("mki,mkj->mij", neighbor_points, neighbor_points)
+
+        # Add regularization
+        AtA = AtA + 1e-6 * np.eye(3, dtype=np.float32)
+
+        # A^T @ b where b = -1: -sum over k
+        Atb = -np.sum(neighbor_points, axis=1)  # [M, 3]
+
+        # Custom batched 3x3 inverse (faster than linalg.solve for small matrices)
+        AtA_inv = _batch_inv_3x3_np(AtA)
+
+        # x = AtA_inv @ Atb  (batch matrix-vector multiply)
+        normvecs = np.einsum("mij,mj->mi", AtA_inv, Atb)  # [M, 3]
+
+        # Compute norms and normalize
+        norms = np.linalg.norm(normvecs, axis=1, keepdims=True)  # [M, 1]
+        valid = (norms > 1e-6).flatten()  # [M]
+
+        safe_norms = np.where(norms > 1e-6, norms, 1.0)
+        normals = (normvecs / safe_norms).astype(np.float32)  # [M, 3]
+        plane_dists = (1.0 / safe_norms).flatten().astype(np.float32)  # [M]
+
+        # Validate: check all neighbors close to plane
+        residuals = np.abs(np.einsum("mki,mi->mk", neighbor_points, normals) + plane_dists[:, None])
+        max_residuals = np.max(residuals, axis=1)
+        valid &= max_residuals < self.plane_threshold
+
+        # Flip normals to point towards query
+        centroids = np.mean(neighbor_points, axis=1)
+        to_query = query_points - centroids
+        dot_products = np.sum(normals * to_query, axis=1)
+        flip_mask = dot_products < 0
+        normals[flip_mask] *= -1
+        plane_dists[flip_mask] *= -1
+
+        return normals, plane_dists, valid
+
+    def add_points(self, points_world: NDArray[np.float32]) -> int:
+        """Add new points to the map, avoiding duplicate voxels.
+
+        Uses neighbor queries to check if voxels are already occupied,
+        similar to Point-LIO's map_incremental approach.
+
+        Args:
+            points_world: Points in world frame [N, 3]
+
+        Returns:
+            Number of points actually added
+        """
+        if not self._initialized:
+            return self.initialize(points_world)
+
+        # First downsample incoming points to one centroid per voxel
+        downsampled = self._voxel_downsample(points_world)
+        if len(downsampled) == 0:
+            return 0
+
+        # Check which voxels are already occupied in the map
+        # Like Point-LIO: query nearest neighbor and check if it's in the same voxel
+        with self._lock:
+            if self.tree.size() == 0:
+                # Empty map, add all points
+                points_to_add = downsampled
+            else:
+                # Find nearest neighbor for each point
+                dists, _ = self.tree.k_nearest_neighbors(downsampled, 1)
+                nearest_dists = dists[:, 0]
+
+                # A voxel is "occupied" if nearest neighbor is within voxel diagonal
+                # Voxel diagonal = sqrt(3) * voxel_size ≈ 1.732 * voxel_size
+                # Point-LIO uses 0.5 * voxel_size (half voxel) for the check
+                voxel_radius = 0.5 * self.voxel_size
+                unoccupied_mask = nearest_dists > voxel_radius
+
+                points_to_add = downsampled[unoccupied_mask]
+
+            if len(points_to_add) == 0:
+                return 0
+
+            self.tree.add_points(points_to_add)
+            if self._points is not None:
+                self._points = np.vstack([self._points, points_to_add])
+            else:
+                self._points = points_to_add.copy()
+
+        return len(points_to_add)
+
+    def _voxel_downsample(self, points: NDArray[np.float32]) -> NDArray[np.float32]:
+        """Voxel grid downsampling using centroids (like PCL/Point-LIO).
+
+        Computes the centroid of all points in each voxel, outputting
+        one synthetic point per occupied voxel.
+
+        Args:
+            points: Input points [N, 3]
+
+        Returns:
+            Downsampled points [M, 3] where M = number of occupied voxels
+        """
+        if len(points) == 0:
+            return points
+
+        # Quantize to voxel grid
+        voxel_indices = np.floor(points / self.voxel_size).astype(np.int32)
+
+        # Convert voxel indices to unique keys
+        # Shift indices to handle negatives
+        offset = 100000  # Handles coordinates up to ±30km at 0.3m voxels
+        voxel_keys = (
+            (voxel_indices[:, 0] + offset).astype(np.int64) * (2 * offset) ** 2
+            + (voxel_indices[:, 1] + offset).astype(np.int64) * (2 * offset)
+            + (voxel_indices[:, 2] + offset).astype(np.int64)
+        )
+
+        # Find unique voxels and compute centroids
+        unique_keys, inverse_indices = np.unique(voxel_keys, return_inverse=True)
+        n_voxels = len(unique_keys)
+
+        # Accumulate sums per voxel
+        centroids = np.zeros((n_voxels, 3), dtype=np.float64)
+        np.add.at(centroids, inverse_indices, points)
+
+        # Count points per voxel
+        counts = np.bincount(inverse_indices, minlength=n_voxels)
+
+        # Compute mean (centroid)
+        centroids /= counts[:, np.newaxis]
+
+        return centroids.astype(np.float32)
+
+
+def estimate_plane_batch(
+    points: NDArray[np.float32],
+    threshold: float = 0.1,
+) -> tuple[NDArray[np.float32], float] | None:
+    """Estimate plane from points using PCA.
+
+    Standalone function for testing.
+
+    Args:
+        points: Points [N, 3] where N >= 3
+        threshold: Planarity threshold
+
+    Returns:
+        (normal [3], d) where n·p + d = 0, or None if not planar
+    """
+    if len(points) < 3:
+        return None
+
+    centroid = np.mean(points, axis=0)
+    centered = points - centroid
+
+    try:
+        _, s, vh = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+
+    if s[1] < 1e-6:
+        return None
+
+    planarity = s[2] / s[1]
+    if planarity > threshold:
+        return None
+
+    normal = vh[2].astype(np.float32)
+    d = -np.dot(normal, centroid)
+
+    return normal, float(d)

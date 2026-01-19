@@ -670,15 +670,20 @@ def serve(
     static_dir = Path(__file__).parent / "static"
     viewer_path = static_dir / "viewer.html"
     pointcloud_viewer_path = static_dir / "pointcloud_viewer.html"
+    lio_viewer_path = static_dir / "lio_viewer.html"
 
     if viewer_path.exists():
         print(f"📺 Channel viewer: file://{viewer_path}")
 
     # Suggest pointcloud viewer if relevant channels exist
-    if pointcloud_viewer_path.exists():
-        channel_names = g.channel_names
-        if "pointclouds" in channel_names or "lidar" in channel_names:
-            print(f"🔮 Point cloud viewer: file://{pointcloud_viewer_path}")
+    channel_names = g.channel_names
+    has_pointclouds = "pointclouds" in channel_names or "lidar" in channel_names
+    if pointcloud_viewer_path.exists() and has_pointclouds:
+        print(f"🔮 Point cloud viewer: file://{pointcloud_viewer_path}")
+
+    # Suggest LIO viewer if both pose and world_points exist
+    if lio_viewer_path.exists() and "pose" in channel_names and "world_points" in channel_names:
+        print(f"🎯 LIO viewer: file://{lio_viewer_path}")
 
     controller = GraphController(g, host=host, port=port)
     asyncio.run(controller.serve_forever())

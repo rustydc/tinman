@@ -1,0 +1,1181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tinman LIO Viewer</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #1a1a2e; 
+            color: #eee;
+            overflow: hidden;
+        }
+        #map-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        .control-panel {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(22, 33, 62, 0.95);
+            padding: 15px;
+            border-radius: 8px;
+            z-index: 1000;
+            min-width: 300px;
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+        }
+        .control-panel h1 {
+            font-size: 18px;
+            margin-bottom: 15px;
+            color: #00d4ff;
+        }
+        .control-group {
+            margin-bottom: 15px;
+        }
+        .control-group label {
+            display: block;
+            font-size: 12px;
+            color: #888;
+            margin-bottom: 5px;
+        }
+        .control-group input[type="text"] {
+            width: 100%;
+            padding: 8px;
+            border: none;
+            border-radius: 4px;
+            background: #0f3460;
+            color: #fff;
+            font-size: 13px;
+        }
+        .control-group input[type="range"] {
+            width: 100%;
+        }
+        .btn-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .btn {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 13px;
+            flex: 1;
+        }
+        .btn-connect { background: #00d4ff; color: #000; }
+        .btn-connect:hover { background: #00a8cc; }
+        .btn-run { background: #4ade80; color: #000; }
+        .btn-run:hover { background: #22c55e; }
+        .btn-stop { background: #f87171; color: #000; }
+        .btn-stop:hover { background: #ef4444; }
+        .btn:disabled { background: #555; color: #888; cursor: not-allowed; }
+        
+        .status-bar {
+            padding: 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            margin-bottom: 10px;
+            text-align: center;
+        }
+        .status-bar.disconnected { background: #5a0a0a; }
+        .status-bar.connecting { background: #5a5a0a; }
+        .status-bar.connected { background: #0a5a2a; }
+        .status-bar.running { background: #0a5a2a; border: 2px solid #4ade80; }
+        
+        .stats-panel {
+            background: #0a0a1a;
+            padding: 10px;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 11px;
+            line-height: 1.6;
+        }
+        .stats-row {
+            display: flex;
+            justify-content: space-between;
+        }
+        .stats-label { color: #888; }
+        .stats-value { color: #4ade80; }
+        .stats-value.pose { color: #00d4ff; }
+        .stats-value.warn { color: #fbbf24; }
+
+        .meter-container {
+            position: relative;
+            width: 100%;
+            height: 18px;
+            background: #1a1a2e;
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        .meter-bar {
+            position: absolute;
+            left: 0;
+            top: 0;
+            height: 100%;
+            background: #4ade80;
+            border-radius: 3px;
+        }
+        .meter-bar.warn { background: #fbbf24; }
+        .meter-bar.danger { background: #f87171; }
+        .meter-label {
+            position: absolute;
+            width: 100%;
+            text-align: center;
+            line-height: 18px;
+            font-size: 10px;
+            color: #fff;
+            text-shadow: 0 0 3px #000, 0 0 3px #000;
+        }
+        
+        .slider-value {
+            display: inline-block;
+            color: #00d4ff;
+            font-size: 12px;
+            margin-left: 8px;
+        }
+        
+        .toggle-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+        .toggle-btn {
+            flex: 1;
+            padding: 6px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            background: #0f3460;
+            color: #aaa;
+        }
+        .toggle-btn.active {
+            background: #00d4ff;
+            color: #000;
+        }
+        
+        .section-title {
+            font-size: 13px;
+            color: #00d4ff;
+            margin-bottom: 8px;
+            border-bottom: 1px solid #333;
+            padding-bottom: 4px;
+        }
+    </style>
+    <!-- Load deck.gl and msgpack from CDN -->
+    <script src="https://unpkg.com/deck.gl@9.0.16/dist.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@msgpack/msgpack@3.0.0-beta2/dist.es5+umd/msgpack.min.js"></script>
+</head>
+<body>
+    <div id="map-container"></div>
+    
+    <div class="control-panel">
+        <h1>🎯 LIO Viewer</h1>
+        
+        <div class="status-bar disconnected" id="status">Disconnected</div>
+        
+        <div class="control-group">
+            <label>WebSocket URL</label>
+            <input type="text" id="ws-url" value="ws://localhost:8765">
+        </div>
+        
+        <div class="btn-row">
+            <button class="btn btn-connect" id="connect-btn" onclick="connect()">Connect</button>
+            <button class="btn btn-run" id="run-btn" onclick="runGraph()" disabled>▶ Run</button>
+            <button class="btn btn-stop" id="stop-btn" onclick="stopGraph()" disabled>■ Stop</button>
+        </div>
+        
+        <div class="control-group">
+            <div class="section-title">Display Options</div>
+            <div class="toggle-row">
+                <button class="toggle-btn active" id="toggle-points" onclick="toggleLayer('points')">Points</button>
+                <button class="toggle-btn active" id="toggle-pose" onclick="toggleLayer('pose')">Pose</button>
+                <button class="toggle-btn active" id="toggle-trail" onclick="toggleLayer('trail')">Trail</button>
+            </div>
+        </div>
+        
+        <div class="control-group">
+            <label>Point Size <span class="slider-value" id="point-size-value">2 cm</span></label>
+            <input type="range" id="point-size" min="1" max="20" value="2" step="1" 
+                   onchange="updatePointSize(this.value)">
+        </div>
+        
+        <div class="control-group">
+            <label>Point Color</label>
+            <select id="color-mode" onchange="updateColorMode(this.value)" style="width: 100%; padding: 4px; margin-top: 4px; background: #1a1a2e; color: #e0e0e0; border: 1px solid #333; border-radius: 3px;">
+                <option value="height">Height (Z)</option>
+                <option value="intensity">Intensity</option>
+                <option value="residual">Residual</option>
+            </select>
+        </div>
+        
+        <div class="control-group">
+            <label>Point History <span class="slider-value" id="history-value">50</span></label>
+            <input type="range" id="history" min="1" max="500" value="50" step="10"
+                   onchange="updateHistory(this.value)">
+        </div>
+        
+        <div class="control-group">
+            <div class="section-title">📍 Pose</div>
+            <div class="stats-panel">
+                <div class="stats-row">
+                    <span class="stats-label">Elapsed:</span>
+                    <span class="stats-value pose" id="stat-elapsed" style="font-size: 14px; font-weight: bold;">0.0s</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Position:</span>
+                    <span class="stats-value pose" id="stat-pos">[0, 0, 0]</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Velocity:</span>
+                    <span class="stats-value" id="stat-vel">[0, 0, 0]</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Speed:</span>
+                    <span class="stats-value" id="stat-speed">0.00 m/s</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Distance:</span>
+                    <span class="stats-value" id="stat-distance">0.00 m</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <div class="section-title">📈 Quality</div>
+            <div class="stats-panel">
+                <div class="stats-row" style="flex-direction: column; gap: 4px;">
+                    <span class="stats-label">Correspondences:</span>
+                    <div class="meter-container">
+                        <div class="meter-bar" id="stat-corr-bar"></div>
+                        <span class="meter-label" id="stat-corr-label">0%</span>
+                    </div>
+                </div>
+                <div class="stats-row" style="flex-direction: column; gap: 4px;">
+                    <span class="stats-label">Mean Residual:</span>
+                    <div class="meter-container">
+                        <div class="meter-bar" id="stat-residual-bar" style="background: #4ade80;"></div>
+                        <span class="meter-label" id="stat-residual-label">0.000 m</span>
+                    </div>
+                </div>
+                <div class="stats-row" style="flex-direction: column; gap: 4px; margin-top: 8px;">
+                    <span class="stats-label">History (10s):</span>
+                    <canvas id="quality-chart" width="270" height="60" style="background: #1a1a2e; border-radius: 3px;"></canvas>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Position σ:</span>
+                    <span class="stats-value" id="stat-pos-std">0.000 m</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Orientation σ:</span>
+                    <span class="stats-value" id="stat-ori-std">0.000°</span>
+                </div>
+            </div>
+        </div>
+        
+        <div class="control-group">
+            <div class="section-title">📊 Statistics</div>
+            <div class="stats-panel">
+                <div class="stats-row">
+                    <span class="stats-label">Point clouds:</span>
+                    <span class="stats-value" id="stat-clouds">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Poses:</span>
+                    <span class="stats-value" id="stat-poses">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Points visible:</span>
+                    <span class="stats-value" id="stat-points">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Trail points:</span>
+                    <span class="stats-value" id="stat-trail">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Map points:</span>
+                    <span class="stats-value" id="stat-voxels">0</span>
+                </div>
+                <div class="stats-row">
+                    <span class="stats-label">Frame rate:</span>
+                    <span class="stats-value" id="stat-hz">0 Hz</span>
+                </div>
+            </div>
+        </div>
+        
+        <div class="control-group">
+            <div class="section-title">🎮 Controls</div>
+            <div class="stats-panel" style="font-size: 10px; color: #888;">
+                <div>Drag - Rotate view</div>
+                <div>Scroll - Zoom</div>
+                <div>Right-drag - Pan</div>
+                <div>R - Reset view</div>
+                <div>C - Clear trail</div>
+                <div>F - Follow pose</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Extension type code for numpy arrays
+        const EXT_NUMPY = 1;
+        
+        // Helper to create aligned typed array
+        function createAlignedTypedArray(TypedArrayClass, sourceBuffer, sourceOffset, length) {
+            const bytesPerElement = TypedArrayClass.BYTES_PER_ELEMENT;
+            const byteLength = length * bytesPerElement;
+            if (sourceOffset % bytesPerElement === 0) {
+                return new TypedArrayClass(sourceBuffer, sourceOffset, length);
+            }
+            const alignedBuffer = new ArrayBuffer(byteLength);
+            const src = new Uint8Array(sourceBuffer, sourceOffset, byteLength);
+            new Uint8Array(alignedBuffer).set(src);
+            return new TypedArrayClass(alignedBuffer);
+        }
+        
+        // msgpack decoder with numpy support
+        const extensionCodec = new MessagePack.ExtensionCodec();
+        extensionCodec.register({
+            type: EXT_NUMPY,
+            decode: (data) => {
+                const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+                let offset = 0;
+                
+                const dtypeLen = view.getUint8(offset);
+                offset += 1;
+                const dtypeStr = new TextDecoder().decode(data.slice(offset, offset + dtypeLen));
+                offset += dtypeLen;
+                
+                const ndim = view.getUint8(offset);
+                offset += 1;
+                const shape = [];
+                for (let i = 0; i < ndim; i++) {
+                    shape.push(view.getUint32(offset, true));
+                    offset += 4;
+                }
+                
+                const size = shape.reduce((a, b) => a * b, 1);
+                const dataOffset = data.byteOffset + offset;
+                let arr;
+                
+                if (dtypeStr.includes('f4') || dtypeStr === 'float32') {
+                    arr = createAlignedTypedArray(Float32Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('f8') || dtypeStr === 'float64') {
+                    arr = createAlignedTypedArray(Float64Array, data.buffer, dataOffset, size);
+                } else if (dtypeStr.includes('u1') || dtypeStr === 'uint8') {
+                    arr = new Uint8Array(data.buffer, dataOffset, size);
+                } else {
+                    arr = createAlignedTypedArray(Float32Array, data.buffer, dataOffset, size);
+                }
+                
+                return { data: arr, shape: shape, dtype: dtypeStr };
+            }
+        });
+
+        // State
+        let ws = null;
+        let graphState = 'idle';
+        let deckInstance = null;
+        
+        // Display options
+        let showPoints = true;
+        let showPose = true;
+        let showTrail = true;
+        let showMap = true;
+        let pointSize = 2;
+        let maxHistory = 50;
+        let followMode = false;
+        let colorMode = 'height';  // 'height', 'intensity', 'residual'
+        
+        // Data buffers
+        let pointCloudHistory = [];
+        let trajectoryPoints = [];
+        let mapPoints = [];  // Map points [{position}]
+        let mapPlanes = [];  // Map planes [{position, normal}] - for future use
+        const MAX_TRAIL_POINTS = 10000;
+        
+        // Current pose
+        let currentPose = null;
+        let poseCount = 0;
+        let cloudCount = 0;
+        let totalDistance = 0;
+        let lastPosition = null;
+        let firstTimestampNs = null;  // For elapsed time tracking
+
+        // Quality history for time series chart
+        const QUALITY_HISTORY_SECONDS = 10;
+        const QUALITY_HISTORY_MAX = 2500;  // ~250 samples/sec for 10 seconds (215Hz sweep rate)
+        let qualityHistory = [];  // [{time, corr, residual}]
+        
+        // Frame rate tracking
+        let lastFrameTime = Date.now();
+        let frameRateHistory = [];
+        
+        function updateColorMode(value) {
+            colorMode = value;
+            requestAnimationFrame(updateVisualization);
+        }
+        
+        // Initialize deck.gl
+        function initDeck() {
+            deckInstance = new deck.DeckGL({
+                container: 'map-container',
+                views: new deck.OrbitView({
+                    orbitAxis: 'Z',
+                    fov: 50,
+                }),
+                initialViewState: {
+                    target: [0, 0, 0],
+                    rotationX: 60,
+                    rotationOrbit: -45,
+                    zoom: 4,
+                    minZoom: -2,
+                    maxZoom: 10,
+                },
+                controller: {
+                    inertia: true,
+                    scrollZoom: { smooth: true },
+                    keyboard: { moveSpeed: 100 },
+                },
+                parameters: {
+                    clearColor: [0.05, 0.05, 0.1, 1],
+                },
+                layers: [],
+            });
+            
+            // Keyboard controls
+            document.addEventListener('keydown', onKeyDown);
+        }
+        
+        function onKeyDown(e) {
+            switch (e.key.toLowerCase()) {
+                case 'r':
+                    resetView();
+                    break;
+                case 'c':
+                    clearTrail();
+                    break;
+                case 'f':
+                    followMode = !followMode;
+                    console.log('Follow mode:', followMode);
+                    break;
+            }
+        }
+        
+        function resetView() {
+            if (deckInstance) {
+                deckInstance.setProps({
+                    initialViewState: {
+                        target: [0, 0, 0],
+                        rotationX: 60,
+                        rotationOrbit: -45,
+                        zoom: 4,
+                        transitionDuration: 500,
+                    }
+                });
+            }
+            followMode = false;
+        }
+        
+        function clearTrail() {
+            trajectoryPoints = [];
+            totalDistance = 0;
+            lastPosition = null;
+            document.getElementById('stat-distance').textContent = '0.00 m';
+            document.getElementById('stat-trail').textContent = '0';
+            updateVisualization();
+        }
+        
+        // Visualization update
+        function updateVisualization() {
+            if (!deckInstance) return;
+            
+            const layers = [];
+            
+            // Ground grid
+            const gridLines = [];
+            const gridSize = 20;
+            const gridStep = 2;
+            for (let i = -gridSize; i <= gridSize; i += gridStep) {
+                gridLines.push({ start: [-gridSize, i, 0], end: [gridSize, i, 0] });
+                gridLines.push({ start: [i, -gridSize, 0], end: [i, gridSize, 0] });
+            }
+            layers.push(new deck.LineLayer({
+                id: 'grid',
+                data: gridLines,
+                getSourcePosition: d => d.start,
+                getTargetPosition: d => d.end,
+                getColor: [40, 40, 60, 100],
+                getWidth: 1,
+                coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+            }));
+            
+            // World axes at origin
+            layers.push(new deck.LineLayer({
+                id: 'world-axes',
+                data: [
+                    { start: [0, 0, 0], end: [2, 0, 0], color: [255, 80, 80, 200] },
+                    { start: [0, 0, 0], end: [0, 2, 0], color: [80, 255, 80, 200] },
+                    { start: [0, 0, 0], end: [0, 0, 2], color: [80, 80, 255, 200] },
+                ],
+                getSourcePosition: d => d.start,
+                getTargetPosition: d => d.end,
+                getColor: d => d.color,
+                getWidth: 3,
+                coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+            }));
+            
+            // Point clouds
+            if (showPoints && pointCloudHistory.length > 0) {
+                const allPoints = [];
+                const historyLen = pointCloudHistory.length;
+                
+                for (let i = 0; i < historyLen; i++) {
+                    const pc = pointCloudHistory[i];
+                    const age = i / historyLen;
+                    const points = pc.points.data;
+                    const numPoints = pc.points.shape[0];
+                    
+                    // Get optional data arrays
+                    const intensities = pc.intensities ? pc.intensities.data : null;
+                    const residuals = pc.residuals ? pc.residuals.data : null;
+                    
+                    for (let j = 0; j < numPoints; j++) {
+                        const x = points[j * 3];
+                        const y = points[j * 3 + 1];
+                        const z = points[j * 3 + 2];
+                        
+                        // Age fade for all modes
+                        const fade = Math.max(0.3, 1 - age * 0.7);
+                        
+                        let r, g, b;
+                        
+                        if (colorMode === 'intensity' && intensities) {
+                            // Grayscale from intensity (0-255)
+                            const v = intensities[j] * fade;
+                            r = g = b = v;
+                        } else if (colorMode === 'residual' && residuals) {
+                            // Color by residual: green=low, yellow=medium, red=high
+                            // NaN (no correspondence) = gray
+                            const res = residuals[j];
+                            if (isNaN(res)) {
+                                r = g = b = 80 * fade;  // Gray for no correspondence
+                            } else {
+                                // Map residual 0-0.2m to green-yellow-red
+                                const resNorm = Math.max(0, Math.min(1, res / 0.2));
+                                r = Math.floor(resNorm * 255 * fade);
+                                g = Math.floor((1 - resNorm) * 255 * fade);
+                                b = 0;
+                            }
+                        } else {
+                            // Default: color by height (z)
+                            const zNorm = Math.max(0, Math.min(1, (z + 2) / 4)); // -2 to 2m range
+                            r = Math.floor(zNorm * 255 * fade);
+                            g = Math.floor((1 - Math.abs(zNorm - 0.5) * 2) * 255 * fade);
+                            b = Math.floor((1 - zNorm) * 255 * fade);
+                        }
+                        
+                        allPoints.push({
+                            position: [x, y, z],
+                            color: [r, g, b, 200],
+                        });
+                    }
+                }
+                
+                document.getElementById('stat-points').textContent = allPoints.length.toLocaleString();
+                
+                layers.push(new deck.PointCloudLayer({
+                    id: 'point-cloud',
+                    data: allPoints,
+                    getPosition: d => d.position,
+                    getColor: d => d.color,
+                    pointSize: pointSize * 0.01,
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                    sizeUnits: 'meters',
+                }));
+            }
+            
+            // Map points as a point cloud (simple Nx3 points)
+            if (showMap && mapPoints.length > 0) {
+                layers.push(new deck.PointCloudLayer({
+                    id: 'map-points',
+                    data: mapPoints,
+                    getPosition: d => d.position,
+                    getColor: [100, 180, 255, 120],  // Light blue, semi-transparent
+                    pointSize: pointSize * 0.008,  // Slightly smaller than scan points
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                    sizeUnits: 'meters',
+                }));
+            }
+            
+            // Map voxel planes as oriented filled disks using SimpleMeshLayer
+            // (Kept for future use with plane data)
+            if (showMap && typeof mapPlanes !== 'undefined' && mapPlanes.length > 0) {
+                const diskSegments = 16;
+                const diskRadius = 0.1;
+                
+                // Create a unit disk mesh - explicit triangles (no index sharing)
+                const positions = [];
+                for (let i = 0; i < diskSegments; i++) {
+                    const theta1 = (i / diskSegments) * 2 * Math.PI;
+                    const theta2 = ((i + 1) / diskSegments) * 2 * Math.PI;
+                    // Triangle: center, point1, point2
+                    positions.push(0, 0, 0);  // center
+                    positions.push(Math.cos(theta1), Math.sin(theta1), 0);
+                    positions.push(Math.cos(theta2), Math.sin(theta2), 0);
+                }
+                
+                const diskMesh = {
+                    positions: {value: new Float32Array(positions), size: 3},
+                };
+                
+                // Prepare instance data with 4x4 transform matrices
+                const instances = mapPlanes.map(plane => {
+                    const [cx, cy, cz] = plane.position;
+                    const [nx, ny, nz] = plane.normal;
+                    
+                    // Create orthonormal basis
+                    let ux, uy, uz;
+                    if (Math.abs(nz) < 0.9) {
+                        ux = -ny; uy = nx; uz = 0;
+                    } else {
+                        ux = 0; uy = nz; uz = -ny;
+                    }
+                    const ulen = Math.sqrt(ux*ux + uy*uy + uz*uz);
+                    ux /= ulen; uy /= ulen; uz /= ulen;
+                    
+                    const vx = ny*uz - nz*uy;
+                    const vy = nz*ux - nx*uz;
+                    const vz = nx*uy - ny*ux;
+                    
+                    const verticalness = Math.abs(nz);
+                    const r = diskRadius;
+                    
+                    // 4x4 column-major transform matrix
+                    return {
+                        matrix: [
+                            ux*r, uy*r, uz*r, 0,
+                            vx*r, vy*r, vz*r, 0,
+                            nx,   ny,   nz,   0,
+                            cx,   cy,   cz,   1,
+                        ],
+                        color: [
+                            Math.floor(255 * (1 - verticalness)),
+                            Math.floor(100 + 100 * verticalness),
+                            Math.floor(100 + 155 * verticalness),
+                            80  // More translucent
+                        ],
+                    };
+                });
+                
+                layers.push(new deck.SimpleMeshLayer({
+                    id: 'map-planes',
+                    data: instances,
+                    mesh: diskMesh,
+                    getTransformMatrix: d => d.matrix,
+                    getColor: d => d.color,
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                    _useMeshColors: false,
+                    material: false,
+                }));
+            }
+            
+            // Trajectory trail
+            if (showTrail && trajectoryPoints.length > 1) {
+                const trailData = [];
+                for (let i = 1; i < trajectoryPoints.length; i++) {
+                    const age = i / trajectoryPoints.length;
+                    trailData.push({
+                        start: trajectoryPoints[i - 1],
+                        end: trajectoryPoints[i],
+                        color: [0, 180 + age * 75, 255, 200],
+                    });
+                }
+                
+                layers.push(new deck.LineLayer({
+                    id: 'trajectory',
+                    data: trailData,
+                    getSourcePosition: d => d.start,
+                    getTargetPosition: d => d.end,
+                    getColor: d => d.color,
+                    getWidth: 3,
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                }));
+            }
+            
+            // Current pose marker
+            if (showPose && currentPose) {
+                const pos = currentPose.position;
+                const quat = currentPose.orientation; // [x, y, z, w]
+                const poseAxesLen = 0.5;
+                
+                // Rotate axis vectors by quaternion
+                function rotateByQuat(v, q) {
+                    // q = [x, y, z, w], v = [vx, vy, vz]
+                    // v' = v + 2*w*(q_xyz × v) + 2*(q_xyz × (q_xyz × v))
+                    const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+                    const vx = v[0], vy = v[1], vz = v[2];
+                    
+                    // t = 2 * (q_xyz × v)
+                    const tx = 2 * (qy * vz - qz * vy);
+                    const ty = 2 * (qz * vx - qx * vz);
+                    const tz = 2 * (qx * vy - qy * vx);
+                    
+                    // v' = v + w*t + (q_xyz × t)
+                    return [
+                        vx + qw * tx + (qy * tz - qz * ty),
+                        vy + qw * ty + (qz * tx - qx * tz),
+                        vz + qw * tz + (qx * ty - qy * tx)
+                    ];
+                }
+                
+                // Unit axes rotated by orientation
+                const xAxis = rotateByQuat([poseAxesLen, 0, 0], quat);
+                const yAxis = rotateByQuat([0, poseAxesLen, 0], quat);
+                const zAxis = rotateByQuat([0, 0, poseAxesLen], quat);
+                
+                layers.push(new deck.LineLayer({
+                    id: 'pose-axes',
+                    data: [
+                        { start: pos, end: [pos[0] + xAxis[0], pos[1] + xAxis[1], pos[2] + xAxis[2]], color: [255, 100, 100, 255] },
+                        { start: pos, end: [pos[0] + yAxis[0], pos[1] + yAxis[1], pos[2] + yAxis[2]], color: [100, 255, 100, 255] },
+                        { start: pos, end: [pos[0] + zAxis[0], pos[1] + zAxis[1], pos[2] + zAxis[2]], color: [100, 100, 255, 255] },
+                    ],
+                    getSourcePosition: d => d.start,
+                    getTargetPosition: d => d.end,
+                    getColor: d => d.color,
+                    getWidth: 5,
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                }));
+                
+                // Pose position sphere
+                layers.push(new deck.PointCloudLayer({
+                    id: 'pose-point',
+                    data: [{ position: pos, color: [255, 255, 255, 255] }],
+                    getPosition: d => d.position,
+                    getColor: d => d.color,
+                    pointSize: 0.15,
+                    coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                    sizeUnits: 'meters',
+                }));
+            }
+            
+            // Follow mode - update view target
+            if (followMode && currentPose) {
+                const pos = currentPose.position;
+                deckInstance.setProps({
+                    initialViewState: {
+                        ...deckInstance.viewState,
+                        target: [pos[0], pos[1], pos[2]],
+                        transitionDuration: 100,
+                    }
+                });
+            }
+            
+            deckInstance.setProps({ layers });
+        }
+        
+        // Handle pose data
+        function handlePose(data) {
+            poseCount++;
+            
+            // Extract timestamp for elapsed time
+            let timestampNs = data.timestamp_ns;
+            if (timestampNs !== undefined) {
+                // Handle BigInt from msgpack if needed
+                if (typeof timestampNs === 'bigint') {
+                    timestampNs = Number(timestampNs);
+                }
+                if (firstTimestampNs === null) {
+                    firstTimestampNs = timestampNs;
+                }
+                const elapsedSec = (timestampNs - firstTimestampNs) / 1e9;
+                document.getElementById('stat-elapsed').textContent = elapsedSec.toFixed(1) + 's';
+            }
+            
+            // Extract arrays (handle both raw arrays and numpy format)
+            let pos, vel, orient;
+            if (data.position.data) {
+                pos = Array.from(data.position.data);
+                vel = Array.from(data.velocity.data);
+                orient = data.orientation ? Array.from(data.orientation.data) : [0, 0, 0, 1];
+            } else if (Array.isArray(data.position)) {
+                pos = data.position;
+                vel = data.velocity;
+                orient = data.orientation || [0, 0, 0, 1];
+            } else {
+                console.warn('Unknown pose format:', data);
+                return;
+            }
+            
+            currentPose = { position: pos, velocity: vel, orientation: orient };
+            
+            // Add to trajectory
+            trajectoryPoints.push([...pos]);
+            if (trajectoryPoints.length > MAX_TRAIL_POINTS) {
+                trajectoryPoints.shift();
+            }
+            
+            // Calculate distance
+            if (lastPosition) {
+                const dx = pos[0] - lastPosition[0];
+                const dy = pos[1] - lastPosition[1];
+                const dz = pos[2] - lastPosition[2];
+                totalDistance += Math.sqrt(dx*dx + dy*dy + dz*dz);
+            }
+            lastPosition = [...pos];
+            
+            // Update stats
+            document.getElementById('stat-poses').textContent = poseCount;
+            document.getElementById('stat-pos').textContent = 
+                `[${pos[0].toFixed(2)}, ${pos[1].toFixed(2)}, ${pos[2].toFixed(2)}]`;
+            document.getElementById('stat-vel').textContent = 
+                `[${vel[0].toFixed(2)}, ${vel[1].toFixed(2)}, ${vel[2].toFixed(2)}]`;
+            const speed = Math.sqrt(vel[0]*vel[0] + vel[1]*vel[1] + vel[2]*vel[2]);
+            document.getElementById('stat-speed').textContent = speed.toFixed(2) + ' m/s';
+            document.getElementById('stat-distance').textContent = totalDistance.toFixed(2) + ' m';
+            document.getElementById('stat-trail').textContent = trajectoryPoints.length;
+
+            // Update quality metrics if available
+            if (data.quality) {
+                const q = data.quality;
+                
+                // Correspondence meter (0-100%)
+                const corrPct = q.correspondence_ratio * 100;
+                const corrBar = document.getElementById('stat-corr-bar');
+                const corrLabel = document.getElementById('stat-corr-label');
+                corrBar.style.width = Math.min(corrPct, 100) + '%';
+                corrBar.className = 'meter-bar' + (corrPct < 10 ? ' danger' : corrPct < 30 ? ' warn' : '');
+                corrLabel.textContent = corrPct.toFixed(0) + '% (' + q.num_correspondences + ')';
+
+                // Residual meter (0-30cm range, inverted - lower is better)
+                const residualCm = q.mean_residual * 100;
+                const residualPct = Math.min(residualCm / 30 * 100, 100);
+                const resBar = document.getElementById('stat-residual-bar');
+                const resLabel = document.getElementById('stat-residual-label');
+                resBar.style.width = (100 - residualPct) + '%';  // Inverted: full = good
+                resBar.className = 'meter-bar' + (residualCm > 15 ? ' danger' : residualCm > 10 ? ' warn' : '');
+                resLabel.textContent = q.mean_residual.toFixed(3) + ' m';
+
+                document.getElementById('stat-pos-std').textContent = q.position_std.toFixed(3) + ' m';
+                document.getElementById('stat-ori-std').textContent = (q.orientation_std * 180 / Math.PI).toFixed(2) + '°';
+
+                // Add to quality history for time series chart
+                const elapsedSec = firstTimestampNs !== null ? (timestampNs - firstTimestampNs) / 1e9 : 0;
+                qualityHistory.push({
+                    time: elapsedSec,
+                    corr: q.correspondence_ratio,
+                    residual: q.mean_residual
+                });
+                // Keep only last N seconds
+                while (qualityHistory.length > 0 && 
+                       qualityHistory[qualityHistory.length - 1].time - qualityHistory[0].time > QUALITY_HISTORY_SECONDS) {
+                    qualityHistory.shift();
+                }
+                // Also limit by count
+                while (qualityHistory.length > QUALITY_HISTORY_MAX) {
+                    qualityHistory.shift();
+                }
+                drawQualityChart();
+            }
+        }
+
+        // Draw the quality time series chart
+        function drawQualityChart() {
+            const canvas = document.getElementById('quality-chart');
+            const ctx = canvas.getContext('2d');
+            const w = canvas.width;
+            const h = canvas.height;
+
+            // Clear
+            ctx.fillStyle = '#1a1a2e';
+            ctx.fillRect(0, 0, w, h);
+
+            if (qualityHistory.length < 2) return;
+
+            // Always use full width: oldest data on left, newest on right
+            const oldestTime = qualityHistory[0].time;
+            const newestTime = qualityHistory[qualityHistory.length - 1].time;
+            const timeRange = Math.max(newestTime - oldestTime, 0.1);  // Avoid division by zero
+
+            // Draw threshold lines
+            ctx.strokeStyle = '#333';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 2]);
+            
+            // 10% correspondence threshold
+            const y10 = h - (0.1 * h);
+            ctx.beginPath();
+            ctx.moveTo(0, y10);
+            ctx.lineTo(w, y10);
+            ctx.stroke();
+            
+            // 30% correspondence threshold  
+            const y30 = h - (0.3 * h);
+            ctx.beginPath();
+            ctx.moveTo(0, y30);
+            ctx.lineTo(w, y30);
+            ctx.stroke();
+            
+            ctx.setLineDash([]);
+
+            // Draw correspondence line (green)
+            ctx.strokeStyle = '#4ade80';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for (let i = 0; i < qualityHistory.length; i++) {
+                const q = qualityHistory[i];
+                const x = ((q.time - oldestTime) / timeRange) * w;
+                const y = h - (q.corr * h);  // 0-100% maps to h-0
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+
+            // Draw residual line (cyan, scaled 0-30cm = 0-100%)
+            ctx.strokeStyle = '#00d4ff';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            for (let i = 0; i < qualityHistory.length; i++) {
+                const q = qualityHistory[i];
+                const x = ((q.time - oldestTime) / timeRange) * w;
+                const residualPct = Math.min(q.residual / 0.3, 1);  // 0-30cm -> 0-1
+                const y = h - (residualPct * h);
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+
+            // Legend with time range
+            ctx.font = '9px sans-serif';
+            ctx.fillStyle = '#4ade80';
+            ctx.fillText('corr', 5, 10);
+            ctx.fillStyle = '#00d4ff';
+            ctx.fillText('res', 35, 10);
+            ctx.fillStyle = '#666';
+            ctx.fillText(timeRange.toFixed(1) + 's', w - 25, 10);
+        }
+        
+        // Handle point cloud data
+        function handlePointCloud(data) {
+            cloudCount++;
+            
+            // Frame rate
+            const now = Date.now();
+            const dt = now - lastFrameTime;
+            lastFrameTime = now;
+            frameRateHistory.push(1000 / dt);
+            if (frameRateHistory.length > 30) frameRateHistory.shift();
+            const avgHz = frameRateHistory.reduce((a, b) => a + b, 0) / frameRateHistory.length;
+            
+            document.getElementById('stat-clouds').textContent = cloudCount;
+            document.getElementById('stat-hz').textContent = avgHz.toFixed(1) + ' Hz';
+            
+            // Add to history
+            pointCloudHistory.unshift(data);
+            while (pointCloudHistory.length > maxHistory) {
+                pointCloudHistory.pop();
+            }
+        }
+        
+        // Handle map data (Nx3 points)
+        function handleMap(data) {
+            if (data && data.points && data.points.data) {
+                const arr = data.points.data;
+                const numPoints = data.points.shape[0];
+                mapPoints = [];
+                for (let i = 0; i < numPoints; i++) {
+                    const idx = i * 3;
+                    mapPoints.push({
+                        position: [arr[idx], arr[idx + 1], arr[idx + 2]],
+                    });
+                }
+                document.getElementById('stat-voxels').textContent = numPoints.toLocaleString();
+            }
+        }
+        
+        // Handle binary messages
+        function handleBinaryMessage(arrayBuffer) {
+            try {
+                const msg = MessagePack.decode(new Uint8Array(arrayBuffer), { extensionCodec });
+                
+                if (msg.channel === 'world_points') {
+                    handlePointCloud(msg.data);
+                } else if (msg.channel === 'pose') {
+                    handlePose(msg.data);
+                } else if (msg.channel === 'map') {
+                    handleMap(msg.data);
+                }
+                
+                // Throttle visualization updates
+                requestAnimationFrame(updateVisualization);
+            } catch (e) {
+                console.error('Failed to decode message:', e);
+            }
+        }
+        
+        // Handle control messages
+        function handleControlMessage(msg) {
+            if (msg.status) {
+                setGraphStatus(msg.status);
+            }
+            if (msg.channels) {
+                // Subscribe to world_points, pose, and map
+                const toSubscribe = msg.channels.filter(ch => 
+                    ch === 'world_points' || ch === 'pose' || ch === 'map'
+                );
+                if (toSubscribe.length > 0 && ws) {
+                    ws.send(JSON.stringify({ subscribe: toSubscribe }));
+                }
+            }
+            if (msg.error) {
+                console.error('Server error:', msg.error);
+            }
+            updateButtons();
+        }
+        
+        // WebSocket connection
+        function connect() {
+            const url = document.getElementById('ws-url').value;
+            setStatus('connecting', 'Connecting...');
+            
+            ws = new WebSocket(url);
+            ws.binaryType = 'arraybuffer';
+            
+            ws.onopen = () => {
+                setStatus('connected', 'Connected');
+                updateButtons();
+            };
+            
+            ws.onclose = () => {
+                setStatus('disconnected', 'Disconnected');
+                setGraphStatus('idle');
+                updateButtons();
+                ws = null;
+            };
+            
+            ws.onerror = (e) => {
+                setStatus('disconnected', 'Connection Error');
+                console.error('WebSocket error:', e);
+            };
+            
+            ws.onmessage = (event) => {
+                if (typeof event.data === 'string') {
+                    handleControlMessage(JSON.parse(event.data));
+                } else {
+                    handleBinaryMessage(event.data);
+                }
+            };
+        }
+        
+        function runGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                // Reset state
+                pointCloudHistory = [];
+                trajectoryPoints = [];
+                currentPose = null;
+                poseCount = 0;
+                cloudCount = 0;
+                totalDistance = 0;
+                lastPosition = null;
+                firstTimestampNs = null;
+                frameRateHistory = [];
+                qualityHistory = [];
+                document.getElementById('stat-elapsed').textContent = '0.0s';
+                // Clear the chart
+                const canvas = document.getElementById('quality-chart');
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#1a1a2e';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ws.send(JSON.stringify({ run: true }));
+            }
+        }
+        
+        function stopGraph() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ stop: true }));
+            }
+        }
+        
+        function setStatus(cls, text) {
+            const el = document.getElementById('status');
+            el.className = 'status-bar ' + cls;
+            el.textContent = text;
+        }
+        
+        function setGraphStatus(status) {
+            graphState = status;
+            const statusEl = document.getElementById('status');
+            if (status === 'running') {
+                statusEl.className = 'status-bar running';
+                statusEl.textContent = 'Running';
+            } else if (ws && ws.readyState === WebSocket.OPEN) {
+                statusEl.className = 'status-bar connected';
+                statusEl.textContent = status === 'stopped' ? 'Stopped' : 'Connected';
+            }
+            updateButtons();
+        }
+        
+        function updateButtons() {
+            const connected = ws && ws.readyState === WebSocket.OPEN;
+            document.getElementById('run-btn').disabled = !connected || graphState === 'running';
+            document.getElementById('stop-btn').disabled = !connected || graphState !== 'running';
+            document.getElementById('connect-btn').textContent = connected ? 'Disconnect' : 'Connect';
+            document.getElementById('connect-btn').onclick = connected ? disconnect : connect;
+        }
+        
+        function disconnect() {
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        }
+        
+        function toggleLayer(layer) {
+            const btn = document.getElementById('toggle-' + layer);
+            switch (layer) {
+                case 'points':
+                    showPoints = !showPoints;
+                    btn.classList.toggle('active', showPoints);
+                    break;
+                case 'pose':
+                    showPose = !showPose;
+                    btn.classList.toggle('active', showPose);
+                    break;
+                case 'trail':
+                    showTrail = !showTrail;
+                    btn.classList.toggle('active', showTrail);
+                    break;
+            }
+            updateVisualization();
+        }
+        
+        function updatePointSize(value) {
+            pointSize = parseFloat(value);
+            document.getElementById('point-size-value').textContent = value + ' cm';
+            updateVisualization();
+        }
+        
+        function updateHistory(value) {
+            maxHistory = parseInt(value);
+            document.getElementById('history-value').textContent = value;
+            while (pointCloudHistory.length > maxHistory) {
+                pointCloudHistory.pop();
+            }
+            updateVisualization();
+        }
+        
+        // Initialize on load
+        window.onload = initDeck;
+    </script>
+</body>
+</html>

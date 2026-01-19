@@ -5,8 +5,15 @@ description = "A blob logging and pub/sub node framework"
 requires-python = ">=3.12"
 dependencies = [
     "cyclopts>=3.0",
+    "likd-tree>=1.0.2",
     "matplotlib>=3.10.7",
+    "mlx>=0.30.3",
+    "msgpack>=1.1.2",
+    "websockets>=15.0.1",
 ]
+
+[tool.uv.sources]
+likd-tree = { path = "deps/likd-tree/python" }
 
 [project.scripts]
 tinman = "tinman.cli:main"

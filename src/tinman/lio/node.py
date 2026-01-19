@@ -47,10 +47,11 @@ class Pose:
 
 @dataclass
 class WorldPoints:
-    """Transformed points in world frame for visualization."""
+    """Transformed points in world frame with sensor origin for ray tracing."""
 
     timestamp_ns: int
     points: NDArray[np.float32]  # [N, 3] in world frame
+    origin: NDArray[np.float32]  # [3] sensor origin in world frame
     intensities: NDArray[np.uint8] | None = None  # [N] intensity values (0-255)
     residuals: NDArray[np.float32] | None = None  # [N] point-to-plane residuals
 
@@ -119,6 +120,7 @@ class WorldPointsCodec(Codec[WorldPoints]):
         - n_points: uint32
         - has_intensities: uint8 (0 or 1)
         - has_residuals: uint8 (0 or 1)
+        - origin: 3 x float32
         - points: N x 3 x float32
         - intensities (if has_intensities): N x uint8
         - residuals (if has_residuals): N x float32
@@ -138,7 +140,9 @@ class WorldPointsCodec(Codec[WorldPoints]):
             int(has_residuals),
         )
 
-        data = header + item.points.astype(np.float32).tobytes()
+        # Origin (3 floats) + points
+        data = header + item.origin.astype(np.float32).tobytes()
+        data += item.points.astype(np.float32).tobytes()
 
         if has_intensities and item.intensities is not None:
             data += item.intensities.astype(np.uint8).tobytes()
@@ -156,6 +160,12 @@ class WorldPointsCodec(Codec[WorldPoints]):
         )
 
         offset = 14
+
+        # Read origin (3 floats)
+        origin = np.frombuffer(data_bytes[offset : offset + 12], dtype=np.float32).copy()
+        offset += 12
+
+        # Read points
         points_size = n_points * 3 * 4  # 3 floats per point
         points = np.frombuffer(data_bytes[offset : offset + points_size], dtype=np.float32).reshape(
             -1, 3
@@ -174,6 +184,7 @@ class WorldPointsCodec(Codec[WorldPoints]):
         return WorldPoints(
             timestamp_ns=timestamp_ns,
             points=points,
+            origin=origin,
             intensities=intensities,
             residuals=residuals,
         )
@@ -328,14 +339,16 @@ class LioProcessor:
 
         # Initialize map or process
         if not self.map.initialized:
-            n_added = self.map.initialize(points_world)
+            position = self.eskf.state.position.astype(np.float32)
+            n_added = self.map.initialize(points_world, origin=position)
             self.scan_count += 1
             print(f"Map initialized with {n_added} points")
             return self._make_outputs(cloud.timestamp_ns, points_world, cloud.intensities)
 
         # During warmup: just add points to map, don't do EKF updates
         if self.scan_count < self.warmup_scans:
-            self.map.add_points(points_world)
+            position = self.eskf.state.position.astype(np.float32)
+            self.map.add_points(points_world, origin=position)
             self.scan_count += 1
             self.total_scans += 1
             if self.scan_count == self.warmup_scans:
@@ -365,10 +378,11 @@ class LioProcessor:
 
             # Transform this batch with current pose
             points_world_batch = self._transform_to_world_gpu(points_body_batch)
+            position = self.eskf.state.position.astype(np.float32)
 
             # Find correspondences for this batch
             normals, distances, valid_indices = self.map.find_correspondences_batch(
-                points_world_batch
+                points_world_batch, origin=position
             )
 
             if len(valid_indices) > 0:
@@ -405,10 +419,11 @@ class LioProcessor:
 
         # Re-transform all points with final pose for map update
         points_world = self._transform_to_world_gpu(points_body)
+        position = self.eskf.state.position.astype(np.float32)
 
         # Always add points to map to keep it fresh
         # The map's voxel check prevents duplicates
-        self.map.add_points(points_world)
+        self.map.add_points(points_world, origin=position)
 
         self.scan_count += 1
         self.total_scans += 1
@@ -469,6 +484,7 @@ class LioProcessor:
         world_points = WorldPoints(
             timestamp_ns=timestamp_ns,
             points=points_world,
+            origin=position.astype(np.float32),  # Sensor origin is current position
             intensities=intensities,
             residuals=residuals,
         )

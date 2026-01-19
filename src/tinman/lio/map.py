@@ -92,24 +92,32 @@ class LioMap:
 
         # Store points for plane estimation (likd-tree doesn't store points)
         self._points: NDArray[np.float32] | None = None
+        # Store view directions (sensor-to-point, normalized) for each point
+        self._view_dirs: NDArray[np.float32] | None = None
         self._lock = Lock()
 
         self._initialized = False
 
-    def initialize(self, points_world: NDArray[np.float32]) -> int:
+    def initialize(
+        self,
+        points_world: NDArray[np.float32],
+        origin: NDArray[np.float32] | None = None,
+    ) -> int:
         """Initialize map with first point cloud.
 
         Args:
             points_world: Points in world frame [N, 3]
+            origin: Sensor origin for view direction computation [3]
 
         Returns:
             Number of points added to map
         """
-        downsampled = self._voxel_downsample(points_world)
+        downsampled, view_dirs = self._voxel_downsample(points_world, origin)
 
         with self._lock:
             self.tree.build(downsampled)
             self._points = downsampled.copy()
+            self._view_dirs = view_dirs.copy() if view_dirs is not None else None
             self._initialized = True
 
         return len(downsampled)
@@ -137,6 +145,7 @@ class LioMap:
     def find_correspondences_batch(
         self,
         points_world: NDArray[np.float32],
+        origin: NDArray[np.float32] | None = None,
     ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int32]]:
         """Find plane correspondences for multiple points (vectorized).
 
@@ -145,6 +154,7 @@ class LioMap:
 
         Args:
             points_world: Query points in world frame [N, 3]
+            origin: Sensor origin for view direction filtering [3]
 
         Returns:
             Tuple of:
@@ -165,14 +175,52 @@ class LioMap:
         if n_points == 0:
             return empty_result
 
-        # Batch k-NN query (C++ accelerated)
+        # Compute query view directions if origin provided
+        query_view_dirs: NDArray[np.float32] | None = None
+        if origin is not None:
+            view_vecs = points_world - origin
+            view_norms = np.linalg.norm(view_vecs, axis=1, keepdims=True)
+            view_norms = np.maximum(view_norms, 1e-6)
+            query_view_dirs = (view_vecs / view_norms).astype(np.float32)
+
+        # Batch k-NN query (C++ accelerated) - request more neighbors for filtering
+        k_query = self.k_neighbors * 2 if self._view_dirs is not None else self.k_neighbors
+
         with self._lock:
             dists, knn_indices = self.tree.k_nearest_neighbors(
-                points_world.astype(np.float32), self.k_neighbors
+                points_world.astype(np.float32), k_query
             )
             map_points = self._points
+            map_view_dirs = self._view_dirs
             if map_points is None:
                 return empty_result
+
+        # Filter neighbors by view direction compatibility if we have view dirs
+        if map_view_dirs is not None and query_view_dirs is not None:
+            # Vectorized view direction filtering
+            # Get view directions for all neighbors: [N, k_query, 3]
+            neighbor_views = map_view_dirs[knn_indices]
+
+            # Dot product of each query's view dir with its neighbors' view dirs
+            # query_view_dirs: [N, 3] -> [N, 1, 3]
+            # neighbor_views: [N, k_query, 3]
+            # Result: [N, k_query]
+            dots = np.einsum("ni,nki->nk", query_view_dirs, neighbor_views)
+
+            # Mask incompatible neighbors (dot <= 0)
+            incompatible = dots <= 0
+
+            # Set incompatible neighbors to large distance so they sort to end
+            dists_masked = dists.copy()
+            dists_masked[incompatible] = np.inf
+
+            # Sort each row by masked distance to get compatible neighbors first
+            sort_indices = np.argsort(dists_masked, axis=1)
+
+            # Gather sorted indices and distances
+            row_indices = np.arange(n_points)[:, None]
+            knn_indices = knn_indices[row_indices, sort_indices][:, : self.k_neighbors]
+            dists = dists_masked[row_indices, sort_indices][:, : self.k_neighbors]
 
         # Filter by max distance (using furthest neighbor)
         valid_dist_mask = dists[:, -1] < self.max_dist
@@ -261,7 +309,11 @@ class LioMap:
 
         return normals, plane_dists, valid
 
-    def add_points(self, points_world: NDArray[np.float32]) -> int:
+    def add_points(
+        self,
+        points_world: NDArray[np.float32],
+        origin: NDArray[np.float32] | None = None,
+    ) -> int:
         """Add new points to the map, avoiding duplicate voxels.
 
         Uses neighbor queries to check if voxels are already occupied,
@@ -269,15 +321,16 @@ class LioMap:
 
         Args:
             points_world: Points in world frame [N, 3]
+            origin: Sensor origin for view direction computation [3]
 
         Returns:
             Number of points actually added
         """
         if not self._initialized:
-            return self.initialize(points_world)
+            return self.initialize(points_world, origin)
 
         # First downsample incoming points to one centroid per voxel
-        downsampled = self._voxel_downsample(points_world)
+        downsampled, view_dirs = self._voxel_downsample(points_world, origin)
         if len(downsampled) == 0:
             return 0
 
@@ -287,6 +340,7 @@ class LioMap:
             if self.tree.size() == 0:
                 # Empty map, add all points
                 points_to_add = downsampled
+                views_to_add = view_dirs
             else:
                 # Find nearest neighbor for each point
                 dists, _ = self.tree.k_nearest_neighbors(downsampled, 1)
@@ -299,6 +353,7 @@ class LioMap:
                 unoccupied_mask = nearest_dists > voxel_radius
 
                 points_to_add = downsampled[unoccupied_mask]
+                views_to_add = view_dirs[unoccupied_mask] if view_dirs is not None else None
 
             if len(points_to_add) == 0:
                 return 0
@@ -309,22 +364,36 @@ class LioMap:
             else:
                 self._points = points_to_add.copy()
 
+            if views_to_add is not None:
+                if self._view_dirs is not None:
+                    self._view_dirs = np.vstack([self._view_dirs, views_to_add])
+                else:
+                    self._view_dirs = views_to_add.copy()
+
         return len(points_to_add)
 
-    def _voxel_downsample(self, points: NDArray[np.float32]) -> NDArray[np.float32]:
+    def _voxel_downsample(
+        self,
+        points: NDArray[np.float32],
+        origin: NDArray[np.float32] | None = None,
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32] | None]:
         """Voxel grid downsampling using centroids (like PCL/Point-LIO).
 
         Computes the centroid of all points in each voxel, outputting
-        one synthetic point per occupied voxel.
+        one synthetic point per occupied voxel. Also computes mean view
+        direction per voxel if origin is provided.
 
         Args:
             points: Input points [N, 3]
+            origin: Sensor origin for view direction computation [3]
 
         Returns:
-            Downsampled points [M, 3] where M = number of occupied voxels
+            Tuple of:
+            - Downsampled points [M, 3] where M = number of occupied voxels
+            - View directions [M, 3] or None if origin not provided
         """
         if len(points) == 0:
-            return points
+            return points, None
 
         # Quantize to voxel grid
         voxel_indices = np.floor(points / self.voxel_size).astype(np.int32)
@@ -351,8 +420,28 @@ class LioMap:
 
         # Compute mean (centroid)
         centroids /= counts[:, np.newaxis]
+        centroids = centroids.astype(np.float32)
 
-        return centroids.astype(np.float32)
+        # Compute view directions if origin provided
+        view_dirs: NDArray[np.float32] | None = None
+        if origin is not None:
+            # For each point, compute normalized view direction (sensor to point)
+            view_vecs = points - origin  # [N, 3]
+            view_norms = np.linalg.norm(view_vecs, axis=1, keepdims=True)
+            view_norms = np.maximum(view_norms, 1e-6)
+            normalized_views = view_vecs / view_norms  # [N, 3]
+
+            # Average view direction per voxel
+            voxel_view_dirs = np.zeros((n_voxels, 3), dtype=np.float64)
+            np.add.at(voxel_view_dirs, inverse_indices, normalized_views)
+            voxel_view_dirs /= counts[:, np.newaxis]
+
+            # Re-normalize the averaged directions
+            view_norms = np.linalg.norm(voxel_view_dirs, axis=1, keepdims=True)
+            view_norms = np.maximum(view_norms, 1e-6)
+            view_dirs = (voxel_view_dirs / view_norms).astype(np.float32)
+
+        return centroids, view_dirs
 
 
 def estimate_plane_batch(

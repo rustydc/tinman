@@ -201,6 +201,10 @@
                 <button class="toggle-btn active" id="toggle-pose" onclick="toggleLayer('pose')">Pose</button>
                 <button class="toggle-btn active" id="toggle-trail" onclick="toggleLayer('trail')">Trail</button>
             </div>
+            <div class="toggle-row">
+                <button class="toggle-btn active" id="toggle-map" onclick="toggleLayer('map')">LIO Map</button>
+                <button class="toggle-btn active" id="toggle-voxel-map" onclick="toggleLayer('voxel-map')">Voxel Map</button>
+            </div>
         </div>
         
         <div class="control-group">
@@ -222,6 +226,12 @@
             <label>Point History <span class="slider-value" id="history-value">50</span></label>
             <input type="range" id="history" min="1" max="500" value="50" step="10"
                    onchange="updateHistory(this.value)">
+        </div>
+        
+        <div class="control-group">
+            <label>Voxel Opacity Cutoff <span class="slider-value" id="opacity-cutoff-value">50%</span></label>
+            <input type="range" id="opacity-cutoff" min="0" max="100" value="50" step="5"
+                   onchange="updateOpacityCutoff(this.value)">
         </div>
         
         <div class="control-group">
@@ -391,16 +401,19 @@
         let showPose = true;
         let showTrail = true;
         let showMap = true;
+        let showVoxelMap = true;
         let pointSize = 2;
         let maxHistory = 50;
         let followMode = false;
         let colorMode = 'height';  // 'height', 'intensity', 'residual'
+        let opacityCutoff = 0.5;  // Voxels below this opacity are hidden
         
         // Data buffers
         let pointCloudHistory = [];
         let trajectoryPoints = [];
         let mapPoints = [];  // Map points [{position}]
         let mapPlanes = [];  // Map planes [{position, normal}] - for future use
+        let voxelMapData = null;  // Voxel map snapshot {centroids, normals, intensities, opacities, voxel_size}
         const MAX_TRAIL_POINTS = 10000;
         
         // Current pose
@@ -687,6 +700,109 @@
                     _useMeshColors: false,
                     material: false,
                 }));
+            }
+            
+            // Voxel map as oriented disks (from voxel_mapper_node)
+            if (showVoxelMap && voxelMapData && voxelMapData.centroids) {
+                const centroids = voxelMapData.centroids.data;
+                const normals = voxelMapData.normals.data;
+                const intensities = voxelMapData.intensities ? voxelMapData.intensities.data : null;
+                const opacities = voxelMapData.opacities ? voxelMapData.opacities.data : null;
+                const numVoxels = voxelMapData.centroids.shape[0];
+                const voxelSize = voxelMapData.voxel_size || 0.1;
+                const diskRadius = voxelSize * 0.5;  // Half voxel size
+                
+                const diskSegments = 12;
+                
+                // Create a unit disk mesh
+                const positions = [];
+                for (let i = 0; i < diskSegments; i++) {
+                    const theta1 = (i / diskSegments) * 2 * Math.PI;
+                    const theta2 = ((i + 1) / diskSegments) * 2 * Math.PI;
+                    positions.push(0, 0, 0);
+                    positions.push(Math.cos(theta1), Math.sin(theta1), 0);
+                    positions.push(Math.cos(theta2), Math.sin(theta2), 0);
+                }
+                
+                const diskMesh = {
+                    positions: {value: new Float32Array(positions), size: 3},
+                };
+                
+                // Build instance data
+                const instances = [];
+                for (let i = 0; i < numVoxels; i++) {
+                    const cx = centroids[i * 3];
+                    const cy = centroids[i * 3 + 1];
+                    const cz = centroids[i * 3 + 2];
+                    const nx = normals[i * 3];
+                    const ny = normals[i * 3 + 1];
+                    const nz = normals[i * 3 + 2];
+                    
+                    // Create orthonormal basis from normal
+                    let ux, uy, uz;
+                    if (Math.abs(nz) < 0.9) {
+                        ux = -ny; uy = nx; uz = 0;
+                    } else {
+                        ux = 0; uy = nz; uz = -ny;
+                    }
+                    const ulen = Math.sqrt(ux*ux + uy*uy + uz*uz);
+                    if (ulen < 0.001) continue;  // Skip degenerate normals
+                    ux /= ulen; uy /= ulen; uz /= ulen;
+                    
+                    const vx = ny*uz - nz*uy;
+                    const vy = nz*ux - nx*uz;
+                    const vz = nx*uy - ny*ux;
+                    
+                    const r = diskRadius;
+                    
+                    // Skip voxels below opacity cutoff
+                    const voxelOpacity = opacities ? opacities[i] : 0.5;
+                    if (voxelOpacity < opacityCutoff) {
+                        continue;
+                    }
+                    
+                    // Color by intensity if available, otherwise by normal direction
+                    let red, green, blue;
+                    if (intensities) {
+                        const intensity = intensities[i] / 255.0;
+                        red = Math.floor(intensity * 255);
+                        green = Math.floor(intensity * 255);
+                        blue = Math.floor(intensity * 255);
+                    } else {
+                        // Color by normal direction (vertical = blue, horizontal = orange)
+                        const verticalness = Math.abs(nz);
+                        red = Math.floor(255 * (1 - verticalness));
+                        green = Math.floor(100 + 100 * verticalness);
+                        blue = Math.floor(100 + 155 * verticalness);
+                    }
+                    
+                    instances.push({
+                        matrix: [
+                            ux*r, uy*r, uz*r, 0,
+                            vx*r, vy*r, vz*r, 0,
+                            nx,   ny,   nz,   0,
+                            cx,   cy,   cz,   1,
+                        ],
+                        color: [red, green, blue, 255],
+                    });
+                }
+                
+                if (instances.length > 0) {
+                    layers.push(new deck.SimpleMeshLayer({
+                        id: 'voxel-map',
+                        data: instances,
+                        mesh: diskMesh,
+                        getTransformMatrix: d => d.matrix,
+                        getColor: d => d.color,
+                        coordinateSystem: deck.COORDINATE_SYSTEM.CARTESIAN,
+                        _useMeshColors: false,
+                        material: false,
+                        parameters: {
+                            cullFace: true,
+                            cullMode: 'back',
+                        },
+                    }));
+                }
             }
             
             // Trajectory trail
@@ -1003,6 +1119,21 @@
             }
         }
         
+        // Handle voxel map snapshot data
+        function handleVoxelMap(data) {
+            if (data && data.centroids && data.normals) {
+                voxelMapData = {
+                    centroids: data.centroids,
+                    normals: data.normals,
+                    intensities: data.intensities,
+                    opacities: data.opacities,
+                    voxel_size: data.voxel_size || 0.1,
+                };
+                const numVoxels = data.centroids.shape ? data.centroids.shape[0] : 0;
+                console.log(`Voxel map: ${numVoxels} voxels, size=${voxelMapData.voxel_size}m`);
+            }
+        }
+        
         // Handle binary messages
         function handleBinaryMessage(arrayBuffer) {
             try {
@@ -1014,6 +1145,8 @@
                     handlePose(msg.data);
                 } else if (msg.channel === 'map') {
                     handleMap(msg.data);
+                } else if (msg.channel === 'voxel_map') {
+                    handleVoxelMap(msg.data);
                 }
                 
                 // Throttle visualization updates
@@ -1029,9 +1162,9 @@
                 setGraphStatus(msg.status);
             }
             if (msg.channels) {
-                // Subscribe to world_points, pose, and map
+                // Subscribe to world_points, pose, map, and voxel_map
                 const toSubscribe = msg.channels.filter(ch => 
-                    ch === 'world_points' || ch === 'pose' || ch === 'map'
+                    ch === 'world_points' || ch === 'pose' || ch === 'map' || ch === 'voxel_map'
                 );
                 if (toSubscribe.length > 0 && ws) {
                     ws.send(JSON.stringify({ subscribe: toSubscribe }));
@@ -1090,6 +1223,7 @@
                 firstTimestampNs = null;
                 frameRateHistory = [];
                 qualityHistory = [];
+                voxelMapData = null;
                 document.getElementById('stat-elapsed').textContent = '0.0s';
                 // Clear the chart
                 const canvas = document.getElementById('quality-chart');
@@ -1155,6 +1289,14 @@
                     showTrail = !showTrail;
                     btn.classList.toggle('active', showTrail);
                     break;
+                case 'map':
+                    showMap = !showMap;
+                    btn.classList.toggle('active', showMap);
+                    break;
+                case 'voxel-map':
+                    showVoxelMap = !showVoxelMap;
+                    btn.classList.toggle('active', showVoxelMap);
+                    break;
             }
             updateVisualization();
         }
@@ -1171,6 +1313,12 @@
             while (pointCloudHistory.length > maxHistory) {
                 pointCloudHistory.pop();
             }
+            updateVisualization();
+        }
+        
+        function updateOpacityCutoff(value) {
+            opacityCutoff = parseInt(value) / 100.0;
+            document.getElementById('opacity-cutoff-value').textContent = value + '%';
             updateVisualization();
         }
         

@@ -6,7 +6,6 @@ GPU-accelerated using MLX for matrix operations.
 
 from __future__ import annotations
 
-import mlx.core as mx
 import numpy as np
 from numpy.typing import NDArray
 
@@ -123,12 +122,11 @@ class ESKF:
             np.eye(3) * dt
         )
 
-        # Convert to MLX for GPU computation
-        F_mx = mx.array(F)
-        Q_mx = self.process_noise.build_Q_matrix(dt, n)
+        # Convert to NumPy for computation
+        Q = self.process_noise.build_Q_matrix(dt, n)
 
-        # P = F @ P @ F.T + Q (GPU accelerated)
-        self.cov.P = F_mx @ self.cov.P @ F_mx.T + Q_mx
+        # P = F @ P @ F.T + Q
+        self.cov.P = F @ self.cov.P @ F.T + Q
 
     def _rotation_matrix(self) -> NDArray[np.float64]:
         """Get current rotation matrix from quaternion."""
@@ -188,8 +186,8 @@ class ESKF:
         # Measurement noise
         R = self.measurement_noise.imu_R()
 
-        # Kalman update (GPU accelerated)
-        self._kalman_update(mx.array(z), mx.array(H), R)
+        # Kalman update
+        self._kalman_update(z, H, R)
 
     def _accumulate_imu_init(self, gyro: NDArray, accel: NDArray) -> None:
         """Accumulate IMU samples for initialization."""
@@ -337,12 +335,12 @@ class ESKF:
             H[:, LioState.ROT_IDX : LioState.ROT_IDX + 3] = rot_jacobian
 
             # Kalman update
-            self._kalman_update(mx.array(residuals), mx.array(H), mx.array(R_noise))
+            self._kalman_update(residuals, H, R_noise)
 
         return n_points
 
-    def _kalman_update(self, z: mx.array, H: mx.array, R: mx.array) -> None:
-        """Perform Kalman update step using GPU.
+    def _kalman_update(self, z: NDArray, H: NDArray, R: NDArray) -> None:
+        """Perform Kalman update step using NumPy.
 
         Uses Joseph form for numerical stability.
 
@@ -358,19 +356,17 @@ class ESKF:
         PHt = P @ H.T
         S = H @ PHt + R
 
-        # MLX inv() only works on CPU, so we need to use CPU device
-        S_inv = mx.linalg.inv(S, stream=mx.Device(mx.cpu))
-        mx.eval(S_inv)  # Force evaluation on CPU before continuing
-        K = PHt @ S_inv
+        # Use solve instead of explicit inverse for better numerical stability
+        # K = PHt @ S^-1  =>  K.T = S^-T @ PHt.T  =>  solve(S.T, PHt.T).T
+        K = np.linalg.solve(S.T, PHt.T).T
 
         # State update (error state)
         dx = K @ z
-        dx_np = np.array(dx)
-        self._apply_error_state(dx_np)
+        self._apply_error_state(dx)
 
         # Covariance update (Joseph form for stability)
         # P = (I - K @ H) @ P @ (I - K @ H).T + K @ R @ K.T
-        I_KH = mx.eye(n) - K @ H
+        I_KH = np.eye(n) - K @ H
         self.cov.P = I_KH @ P @ I_KH.T + K @ R @ K.T
 
         # Force symmetry

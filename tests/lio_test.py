@@ -350,7 +350,7 @@ class TestLioMap:
         )
 
         # Centroid-based: one point per voxel
-        downsampled = lio_map._voxel_downsample(points)
+        downsampled, view_dirs = lio_map._voxel_downsample(points)
 
         assert len(downsampled) == 2  # Two voxels -> two centroids
 

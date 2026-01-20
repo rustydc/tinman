@@ -10,14 +10,15 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import cProfile
 import importlib
 import logging
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import cyclopts
 
@@ -28,6 +29,29 @@ from .playback import with_playback
 from .recording import with_recording
 from .runtime import Graph, NodeSpec
 from .stats import with_stats
+
+
+def _run_with_profile(coro: Coroutine[Any, Any, Any], profile: bool) -> None:
+    """Run coroutine, optionally with cProfile instrumentation."""
+    if not profile:
+        asyncio.run(coro)
+        return
+
+    # Generate unique profile filename
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    profile_path = Path(f"tinman_{timestamp}.prof")
+
+    profiler = cProfile.Profile()
+    profiler.enable()
+    try:
+        asyncio.run(coro)
+    finally:
+        profiler.disable()
+        profiler.dump_stats(profile_path)
+        print(f"\n📊 Profile saved to: {profile_path.absolute()}")
+        print(f"   View with: python -m pstats {profile_path}")
+        print(f"   Or: snakeviz {profile_path}")
+
 
 app = cyclopts.App(
     name="tinman",
@@ -218,6 +242,7 @@ def run(
     stats: bool = False,
     timeline: Path | None = None,
     graph: Path | None = None,
+    profile: bool = False,
 ) -> None:
     """Run a node graph.
 
@@ -246,6 +271,8 @@ def run(
         Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
+    profile
+        Enable cProfile profiling. Saves a .prof file to the current directory.
 
     Examples
     --------
@@ -256,6 +283,7 @@ def run(
     $ tinman run myapp:nodes --stats
     $ tinman run myapp:nodes --timeline timeline.svg
     $ tinman run myapp:nodes --graph graph.dot
+    $ tinman run myapp:nodes --profile  # profile with cProfile
     """
     if pickle:
         enable_pickle_codec()
@@ -301,7 +329,7 @@ def run(
     if graph is not None:
         graph.write_text(graph_to_dot(g))
 
-    asyncio.run(g.run())
+    _run_with_profile(g.run(), profile)
 
 
 def _parse_duration(value: str) -> float:
@@ -361,6 +389,7 @@ def playback(
     stats: bool = False,
     timeline: Path | None = None,
     graph: Path | None = None,
+    profile: bool = False,
 ) -> None:
     """Play back recorded logs through nodes.
 
@@ -398,6 +427,8 @@ def playback(
         Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
+    profile
+        Enable cProfile profiling. Saves a .prof file to the current directory.
 
     Examples
     --------
@@ -410,6 +441,7 @@ def playback(
     $ tinman playback myapp:consumer --stats
     $ tinman playback myapp:consumer --timeline timeline.svg
     $ tinman playback myapp:consumer --graph graph.dot
+    $ tinman playback myapp:consumer --profile  # profile with cProfile
     """
     # Determine playback directory
     if from_ is None:
@@ -487,7 +519,7 @@ def playback(
         graph.write_text(graph_to_dot(g))
 
     # Run
-    asyncio.run(g.run())
+    _run_with_profile(g.run(), profile)
 
 
 @app.command
@@ -569,6 +601,7 @@ def serve(
     stats: bool = False,
     timeline: Path | None = None,
     graph: Path | None = None,
+    profile: bool = False,
 ) -> None:
     """Serve a node graph via WebSocket with run/stop control.
 
@@ -606,6 +639,8 @@ def serve(
         Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
+    profile
+        Enable cProfile profiling. Saves a .prof file to the current directory.
 
     Examples
     --------
@@ -613,6 +648,7 @@ def serve(
     $ tinman serve myapp:nodes --port 9000
     $ tinman serve myapp:nodes --host 0.0.0.0 --port 8080  # allow external connections
     $ tinman serve examples.l2_decoder:l2_decoder --from lidar-cap  # replay with web viewer
+    $ tinman serve myapp:nodes --profile  # profile with cProfile
     """
     try:
         from .web import GraphController
@@ -686,7 +722,7 @@ def serve(
         print(f"🎯 LIO viewer: file://{lio_viewer_path}")
 
     controller = GraphController(g, host=host, port=port)
-    asyncio.run(controller.serve_forever())
+    _run_with_profile(controller.serve_forever(), profile)
 
 
 @app.command

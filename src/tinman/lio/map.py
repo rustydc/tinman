@@ -67,6 +67,7 @@ class LioMap:
     - Thread-safe map updates
     - Batch k-NN queries (C++ accelerated)
     - Vectorized plane estimation (NumPy batched ops)
+    - Pre-allocated point storage to avoid np.vstack overhead
     """
 
     def __init__(
@@ -75,6 +76,7 @@ class LioMap:
         k_neighbors: int = 5,
         plane_threshold: float = 0.1,  # Tightened from 0.1 to reject noisy planes (glass, etc)
         max_dist: float = 2.2,  # Point-LIO uses sqrt(5) ≈ 2.24m
+        points_capacity: int = 500_000,  # Pre-allocate for this many points
     ):
         """Initialize LIO map.
 
@@ -83,6 +85,7 @@ class LioMap:
             k_neighbors: Number of neighbors for plane estimation (Point-LIO uses 5)
             plane_threshold: Max point-to-plane residual in meters (Point-LIO uses 0.1)
             max_dist: Maximum furthest neighbor distance (Point-LIO uses sqrt(5)≈2.236)
+            points_capacity: Initial capacity for point storage (will grow if needed)
         """
         self.tree = likd_tree.KDTree()
         self.voxel_size = voxel_size
@@ -90,12 +93,14 @@ class LioMap:
         self.plane_threshold = plane_threshold
         self.max_dist = max_dist
 
-        # Store points for plane estimation (likd-tree doesn't store points)
-        self._points: NDArray[np.float32] | None = None
-        # Store view directions (sensor-to-point, normalized) for each point
-        self._view_dirs: NDArray[np.float32] | None = None
+        # Pre-allocated point storage (avoids np.vstack overhead)
+        self._points_capacity = points_capacity
+        self._points: NDArray[np.float32] = np.empty((points_capacity, 3), dtype=np.float32)
+        self._view_dirs: NDArray[np.float32] = np.empty((points_capacity, 3), dtype=np.float32)
+        self._num_points = 0
+        self._has_view_dirs = False
+        
         self._lock = Lock()
-
         self._initialized = False
 
     def initialize(
@@ -113,14 +118,38 @@ class LioMap:
             Number of points added to map
         """
         downsampled, view_dirs = self._voxel_downsample(points_world, origin)
+        n = len(downsampled)
 
         with self._lock:
             self.tree.build(downsampled)
-            self._points = downsampled.copy()
-            self._view_dirs = view_dirs.copy() if view_dirs is not None else None
+            
+            # Ensure capacity
+            if n > self._points_capacity:
+                self._grow_capacity(n * 2)
+            
+            self._points[:n] = downsampled
+            self._num_points = n
+            
+            if view_dirs is not None:
+                self._view_dirs[:n] = view_dirs
+                self._has_view_dirs = True
+            
             self._initialized = True
 
-        return len(downsampled)
+        return n
+
+    def _grow_capacity(self, new_capacity: int) -> None:
+        """Grow pre-allocated arrays to new capacity. Must hold lock."""
+        new_points = np.empty((new_capacity, 3), dtype=np.float32)
+        new_points[:self._num_points] = self._points[:self._num_points]
+        self._points = new_points
+        
+        new_view_dirs = np.empty((new_capacity, 3), dtype=np.float32)
+        if self._has_view_dirs:
+            new_view_dirs[:self._num_points] = self._view_dirs[:self._num_points]
+        self._view_dirs = new_view_dirs
+        
+        self._points_capacity = new_capacity
 
     @property
     def initialized(self) -> bool:
@@ -129,7 +158,7 @@ class LioMap:
 
     def size(self) -> int:
         """Return number of points in map."""
-        return self.tree.size()
+        return self._num_points
 
     def get_all_points(self) -> NDArray[np.float32] | None:
         """Get all points in map.
@@ -138,9 +167,9 @@ class LioMap:
             [N, 3] array of all map points, or None if not initialized
         """
         with self._lock:
-            if self._points is None:
+            if not self._initialized:
                 return None
-            return self._points.copy()
+            return self._points[:self._num_points].copy()
 
     def find_correspondences_batch(
         self,
@@ -168,7 +197,7 @@ class LioMap:
             np.zeros(0, dtype=np.int32),
         )
 
-        if not self._initialized or self.tree.size() < self.k_neighbors:
+        if not self._initialized or self._num_points < self.k_neighbors:
             return empty_result
 
         n_points = len(points_world)
@@ -184,16 +213,15 @@ class LioMap:
             query_view_dirs = (view_vecs / view_norms).astype(np.float32)
 
         # Batch k-NN query (C++ accelerated) - request more neighbors for filtering
-        k_query = self.k_neighbors * 2 if self._view_dirs is not None else self.k_neighbors
+        k_query = self.k_neighbors * 2 if self._has_view_dirs else self.k_neighbors
 
         with self._lock:
             dists, knn_indices = self.tree.k_nearest_neighbors(
                 points_world.astype(np.float32), k_query
             )
-            map_points = self._points
-            map_view_dirs = self._view_dirs
-            if map_points is None:
-                return empty_result
+            # Get sliced views of the actual data
+            map_points = self._points[:self._num_points]
+            map_view_dirs = self._view_dirs[:self._num_points] if self._has_view_dirs else None
 
         # Filter neighbors by view direction compatibility if we have view dirs
         if map_view_dirs is not None and query_view_dirs is not None:
@@ -337,7 +365,7 @@ class LioMap:
         # Check which voxels are already occupied in the map
         # Like Point-LIO: query nearest neighbor and check if it's in the same voxel
         with self._lock:
-            if self.tree.size() == 0:
+            if self._num_points == 0:
                 # Empty map, add all points
                 points_to_add = downsampled
                 views_to_add = view_dirs
@@ -355,22 +383,28 @@ class LioMap:
                 points_to_add = downsampled[unoccupied_mask]
                 views_to_add = view_dirs[unoccupied_mask] if view_dirs is not None else None
 
-            if len(points_to_add) == 0:
+            n_add = len(points_to_add)
+            if n_add == 0:
                 return 0
 
+            # Ensure capacity
+            new_total = self._num_points + n_add
+            if new_total > self._points_capacity:
+                self._grow_capacity(max(new_total * 2, self._points_capacity * 2))
+
+            # Add to k-d tree
             self.tree.add_points(points_to_add)
-            if self._points is not None:
-                self._points = np.vstack([self._points, points_to_add])
-            else:
-                self._points = points_to_add.copy()
-
+            
+            # Add to pre-allocated arrays using slice assignment (fast!)
+            self._points[self._num_points:new_total] = points_to_add
+            
             if views_to_add is not None:
-                if self._view_dirs is not None:
-                    self._view_dirs = np.vstack([self._view_dirs, views_to_add])
-                else:
-                    self._view_dirs = views_to_add.copy()
+                self._view_dirs[self._num_points:new_total] = views_to_add
+                self._has_view_dirs = True
+            
+            self._num_points = new_total
 
-        return len(points_to_add)
+        return n_add
 
     def _voxel_downsample(
         self,

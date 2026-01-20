@@ -1,6 +1,6 @@
 """LIO state representation and covariance management.
 
-Uses MLX for GPU-accelerated covariance operations.
+Uses NumPy for covariance operations (faster than MLX for small matrices).
 State uses output mode: angular velocity and acceleration are estimated.
 """
 
@@ -123,10 +123,10 @@ class LioState:
 class LioCovariance:
     """Error-state covariance matrix.
 
-    Uses MLX for GPU-accelerated matrix operations.
+    Uses NumPy for matrix operations (faster than MLX for small matrices).
     """
 
-    P: mx.array  # [ERROR_DIM, ERROR_DIM]
+    P: NDArray[np.float64]  # [ERROR_DIM, ERROR_DIM]
 
     @staticmethod
     def initial(
@@ -186,16 +186,17 @@ class LioCovariance:
             dtype=np.float64,
         )[:error_dim]
 
-        return LioCovariance(P=mx.diag(mx.array(stds**2)))
+        return LioCovariance(P=np.diag(stds**2))
 
     def to_numpy(self) -> NDArray[np.float64]:
         """Convert to NumPy array."""
-        return np.array(self.P)
+        return self.P.copy()
 
     def condition_number(self) -> float:
         """Compute condition number for numerical stability check."""
-        eigvals = mx.linalg.eigvalsh(self.P)
-        return float(mx.max(eigvals) / mx.max(mx.abs(eigvals[eigvals > 1e-10].min())))
+        eigvals = np.linalg.eigvalsh(self.P)
+        min_pos = eigvals[eigvals > 1e-10].min() if np.any(eigvals > 1e-10) else 1e-10
+        return float(np.max(eigvals) / min_pos)
 
 
 @dataclass
@@ -225,7 +226,7 @@ class ProcessNoise:
     # Accel bias instability (m/s³/√s)
     accel_bias_noise: float = 0.0001
 
-    def build_Q_matrix(self, dt: float, error_dim: int = LioState.ERROR_DIM) -> mx.array:
+    def build_Q_matrix(self, dt: float, error_dim: int = LioState.ERROR_DIM) -> NDArray[np.float64]:
         """Build process noise covariance matrix.
 
         Args:
@@ -235,32 +236,32 @@ class ProcessNoise:
         Returns:
             Process noise covariance matrix [error_dim, error_dim]
         """
-        Q = mx.zeros((error_dim, error_dim))
+        Q = np.zeros((error_dim, error_dim), dtype=np.float64)
 
         # Velocity noise (affects velocity state)
         vel_var = (self.vel_noise * dt) ** 2
         vi, vj = LioState.VEL_IDX, LioState.VEL_IDX + 3
-        Q = Q.at[vi:vj, vi:vj].add(mx.eye(3) * vel_var)
+        Q[vi:vj, vi:vj] = np.eye(3) * vel_var
 
         # Angular velocity noise
         omg_var = (self.gyro_noise * dt) ** 2
         oi, oj = LioState.OMG_IDX, LioState.OMG_IDX + 3
-        Q = Q.at[oi:oj, oi:oj].add(mx.eye(3) * omg_var)
+        Q[oi:oj, oi:oj] = np.eye(3) * omg_var
 
         # Acceleration noise
         acc_var = (self.accel_noise * dt) ** 2
         ai, aj = LioState.ACC_IDX, LioState.ACC_IDX + 3
-        Q = Q.at[ai:aj, ai:aj].add(mx.eye(3) * acc_var)
+        Q[ai:aj, ai:aj] = np.eye(3) * acc_var
 
         # Gyro bias noise
         bg_var = (self.gyro_bias_noise * dt) ** 2
         bgi, bgj = LioState.BG_IDX, LioState.BG_IDX + 3
-        Q = Q.at[bgi:bgj, bgi:bgj].add(mx.eye(3) * bg_var)
+        Q[bgi:bgj, bgi:bgj] = np.eye(3) * bg_var
 
         # Accel bias noise
         ba_var = (self.accel_bias_noise * dt) ** 2
         bai, baj = LioState.BA_IDX, LioState.BA_IDX + 3
-        Q = Q.at[bai:baj, bai:baj].add(mx.eye(3) * ba_var)
+        Q[bai:baj, bai:baj] = np.eye(3) * ba_var
 
         return Q
 
@@ -282,10 +283,10 @@ class MeasurementNoise:
         """LiDAR measurement noise variance."""
         return self.lidar_point_noise**2
 
-    def imu_R(self) -> mx.array:
+    def imu_R(self) -> NDArray[np.float64]:
         """IMU measurement noise covariance [6, 6]."""
-        return mx.diag(
-            mx.array(
+        return np.diag(
+            np.array(
                 [
                     self.imu_gyro_noise**2,
                     self.imu_gyro_noise**2,
@@ -293,6 +294,7 @@ class MeasurementNoise:
                     self.imu_accel_noise**2,
                     self.imu_accel_noise**2,
                     self.imu_accel_noise**2,
-                ]
+                ],
+                dtype=np.float64,
             )
         )

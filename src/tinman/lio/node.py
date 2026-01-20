@@ -11,7 +11,6 @@ import time
 from dataclasses import dataclass
 from typing import Annotated
 
-import mlx.core as mx
 import numpy as np
 from numpy.typing import NDArray
 
@@ -20,7 +19,6 @@ from tinman.oblog import Codec
 
 from .eskf import ESKF
 from .map import LioMap
-from .math import transform_points_batch
 
 
 @dataclass
@@ -333,12 +331,11 @@ class LioProcessor:
         if not self.eskf.initialized:
             return None, None
 
-        # Transform points to world frame (GPU)
         points_body = cloud.points.astype(np.float32)
-        points_world = self._transform_to_world_gpu(points_body)
 
         # Initialize map or process
         if not self.map.initialized:
+            points_world = self._transform_to_world_cpu(points_body)
             position = self.eskf.state.position.astype(np.float32)
             n_added = self.map.initialize(points_world, origin=position)
             self.scan_count += 1
@@ -347,6 +344,7 @@ class LioProcessor:
 
         # During warmup: just add points to map, don't do EKF updates
         if self.scan_count < self.warmup_scans:
+            points_world = self._transform_to_world_cpu(points_body)
             position = self.eskf.state.position.astype(np.float32)
             self.map.add_points(points_world, origin=position)
             self.scan_count += 1
@@ -376,8 +374,8 @@ class LioProcessor:
             batch_end = min(batch_start + bs, n_points)
             points_body_batch = points_body_all[batch_start:batch_end]
 
-            # Transform this batch with current pose
-            points_world_batch = self._transform_to_world_gpu(points_body_batch)
+            # Transform this batch with current pose (CPU - avoids GPU transfer overhead)
+            points_world_batch = self._transform_to_world_cpu(points_body_batch)
             position = self.eskf.state.position.astype(np.float32)
 
             # Find correspondences for this batch
@@ -418,7 +416,7 @@ class LioProcessor:
         self._last_point_residuals = point_residuals
 
         # Re-transform all points with final pose for map update
-        points_world = self._transform_to_world_gpu(points_body)
+        points_world = self._transform_to_world_cpu(points_body)
         position = self.eskf.state.position.astype(np.float32)
 
         # Always add points to map to keep it fresh
@@ -435,18 +433,27 @@ class LioProcessor:
 
         return None, None
 
-    def _transform_to_world_gpu(self, points_body: NDArray[np.float32]) -> NDArray[np.float32]:
-        """Transform points from body to world frame using GPU."""
-        # Use MLX for GPU acceleration
-        points_mx = mx.array(points_body)
-        orientation_mx = mx.array(self.eskf.state.orientation)
-        position_mx = mx.array(self.eskf.state.position)
+    def _transform_to_world_cpu(self, points_body: NDArray[np.float32]) -> NDArray[np.float32]:
+        """Transform points from body to world frame using CPU (NumPy).
 
-        points_world_mx = transform_points_batch(points_mx, orientation_mx, position_mx)
+        Faster than GPU for small batches due to no transfer overhead.
+        """
+        q = self.eskf.state.orientation
+        t = self.eskf.state.position
 
-        # Evaluate and convert back to NumPy
-        mx.eval(points_world_mx)
-        return np.array(points_world_mx, dtype=np.float32)
+        # Quaternion to rotation matrix (inline for speed)
+        x, y, z, w = q
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+
+        R = np.array([
+            [1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)],
+            [2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)],
+            [2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)],
+        ], dtype=np.float32)
+
+        return (points_body @ R.T + t).astype(np.float32)
 
     def _make_outputs(
         self,

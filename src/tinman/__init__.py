@@ -21,6 +21,7 @@ from .oblog import Codec as Codec
 from .oblog import ObLogReader as ObLogReader
 from .oblog import ObLogWriter as ObLogWriter
 from .oblog import enable_pickle_codec as enable_pickle_codec
+from .oblog import safe_unpickle_codec as safe_unpickle_codec
 from .playback import create_playback_graph as create_playback_graph
 from .playback import with_playback as with_playback
 from .pubsub import In as In

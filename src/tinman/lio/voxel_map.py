@@ -7,6 +7,7 @@ Builds a rich 3D map from WorldPoints, tracking per-voxel:
 - Occupancy (hit_count / (hit_count + pass_count))
 """
 
+import math
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -92,8 +93,12 @@ class VoxelMap:
 
     def _point_to_voxel_key(self, point: NDArray[np.float32]) -> tuple[int, int, int]:
         """Convert a 3D point to voxel grid coordinates."""
-        idx = np.floor(point / self.voxel_size).astype(np.int32)
-        return (int(idx[0]), int(idx[1]), int(idx[2]))
+        inv_vs = 1.0 / self.voxel_size
+        return (
+            int(math.floor(point[0] * inv_vs)),
+            int(math.floor(point[1] * inv_vs)),
+            int(math.floor(point[2] * inv_vs)),
+        )
 
     def _get_or_create_voxel(self, key: tuple[int, int, int]) -> Voxel:
         """Get existing voxel or create a new one."""
@@ -129,47 +134,110 @@ class VoxelMap:
         if len(points) == 0:
             return 0
 
-        updated_voxels = set()
+        updated_voxels: set[tuple[int, int, int]] = set()
 
-        for i, point in enumerate(points):
-            # Compute view direction
-            view_dir = point - origin
-            view_norm = np.linalg.norm(view_dir)
-            if view_norm < 0.01:
-                continue
-            view_dir = view_dir / view_norm
+        # === PHASE 1: Vectorized hit voxel processing ===
 
-            # Get voxel key
-            hit_key = self._point_to_voxel_key(point)
+        # Compute all view directions at once
+        view_vecs = points - origin  # [N, 3]
+        view_norms = np.linalg.norm(view_vecs, axis=1)  # [N]
+        valid_mask = view_norms > 0.01
+
+        if not np.any(valid_mask):
+            return 0
+
+        # Filter to valid points
+        valid_points = points[valid_mask]
+        valid_norms = view_norms[valid_mask]
+        valid_view_dirs = view_vecs[valid_mask] / valid_norms[:, np.newaxis]
+        valid_intensities = intensities[valid_mask] if intensities is not None else None
+
+        # Compute voxel keys for all points (vectorized)
+        inv_vs = 1.0 / self.voxel_size
+        voxel_indices = np.floor(valid_points * inv_vs).astype(np.int32)  # [N, 3]
+
+        # Group points by voxel key using unique
+        unique_voxels, inverse_indices, counts = np.unique(
+            voxel_indices, axis=0, return_inverse=True, return_counts=True
+        )
+        n_unique = len(unique_voxels)
+
+        # Compute per-voxel sums using bincount (vectorized aggregation)
+        # Sum of positions per voxel
+        sum_x = np.bincount(inverse_indices, weights=valid_points[:, 0], minlength=n_unique)
+        sum_y = np.bincount(inverse_indices, weights=valid_points[:, 1], minlength=n_unique)
+        sum_z = np.bincount(inverse_indices, weights=valid_points[:, 2], minlength=n_unique)
+
+        # Sum of view directions per voxel
+        sum_vx = np.bincount(inverse_indices, weights=valid_view_dirs[:, 0], minlength=n_unique)
+        sum_vy = np.bincount(inverse_indices, weights=valid_view_dirs[:, 1], minlength=n_unique)
+        sum_vz = np.bincount(inverse_indices, weights=valid_view_dirs[:, 2], minlength=n_unique)
+
+        # Sum of intensities per voxel (if provided)
+        sum_intensities = None
+        if valid_intensities is not None:
+            sum_intensities = np.bincount(
+                inverse_indices, weights=valid_intensities.astype(np.float64), minlength=n_unique
+            )
+
+        # Update hit voxels with aggregated data
+        for idx in range(n_unique):
+            vx, vy, vz = unique_voxels[idx]
+            hit_key = (int(vx), int(vy), int(vz))
             voxel = self._get_or_create_voxel(hit_key)
 
-            # Skip permanently free voxels (robot passed through)
             if voxel.free:
                 continue
 
-            # Update centroid (running mean)
-            n = voxel.hit_count
-            voxel.hit_count += 1
-            voxel.centroid = (voxel.centroid * n + point) / voxel.hit_count
+            count = counts[idx]
+            old_n = voxel.hit_count
+            new_n = old_n + count
 
-            # Update covariance sums
-            voxel.sum_pos += point.astype(np.float64)
-            voxel.sum_outer += np.outer(point, point)
+            # Update centroid (weighted mean)
+            new_sum = np.array([sum_x[idx], sum_y[idx], sum_z[idx]], dtype=np.float32)
+            voxel.centroid = (voxel.centroid * old_n + new_sum) / new_n
 
-            # Update view direction (running mean)
-            voxel.view_direction = (voxel.view_direction * n + view_dir) / voxel.hit_count
+            # Update covariance sums - need to compute outer products for points in this voxel
+            # Get indices of points belonging to this voxel
+            voxel.sum_pos += np.array([sum_x[idx], sum_y[idx], sum_z[idx]], dtype=np.float64)
+
+            # For outer product, we need individual points - do this per-voxel
+            voxel_point_mask = inverse_indices == idx
+            voxel_points = valid_points[voxel_point_mask]
+            for pt in voxel_points:
+                voxel.sum_outer += np.outer(pt, pt)
+
+            # Update view direction (weighted mean)
+            new_view_sum = np.array([sum_vx[idx], sum_vy[idx], sum_vz[idx]], dtype=np.float32)
+            voxel.view_direction = (voxel.view_direction * old_n + new_view_sum) / new_n
 
             # Update intensity
-            if intensities is not None:
-                voxel.intensity_sum += float(intensities[i])
-                voxel.intensity_count += 1
+            if sum_intensities is not None:
+                voxel.intensity_sum += sum_intensities[idx]
+                voxel.intensity_count += count
 
+            voxel.hit_count = new_n
             updated_voxels.add(hit_key)
 
-            # Ray trace from origin to point, increment pass_count for traversed voxels
+        # === PHASE 2: Ray tracing for pass-through voxels ===
+        # Only trace rays for points that are far enough (optimization)
+        min_ray_dist = self.voxel_size * 2  # Skip very short rays
+        ray_mask = valid_norms > min_ray_dist
+        ray_points = valid_points[ray_mask]
+
+        # Get hit keys for ray points to exclude from pass-through
+        # Note: voxel_indices is already filtered to valid_points, so just apply ray_mask
+        ray_voxel_indices = voxel_indices[ray_mask]
+
+        for i, point in enumerate(ray_points):
+            hit_key = (
+                int(ray_voxel_indices[i, 0]),
+                int(ray_voxel_indices[i, 1]),
+                int(ray_voxel_indices[i, 2]),
+            )
             pass_keys = self._trace_ray(origin, point)
             for pass_key in pass_keys:
-                if pass_key != hit_key:  # Don't count hit voxel as pass-through
+                if pass_key != hit_key:
                     pass_voxel = self._get_or_create_voxel(pass_key)
                     pass_voxel.pass_count += 1
                     updated_voxels.add(pass_key)
@@ -184,63 +252,99 @@ class VoxelMap:
         """Trace ray from origin to endpoint using 3D DDA algorithm.
 
         Returns list of voxel keys the ray passes through (excluding endpoint).
+        Uses optimized stepping without per-iteration argmin.
         """
         direction = endpoint - origin
-        length = np.linalg.norm(direction)
+        length = float(np.linalg.norm(direction))
         if length < self.voxel_size:
             return []
 
         direction = direction / length  # Normalize
 
-        # Starting voxel
-        current = origin.copy()
-        current_key = self._point_to_voxel_key(current)
-        end_key = self._point_to_voxel_key(endpoint)
+        # DDA setup - extract scalars for faster inner loop
+        dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
+        ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
+        ex, ey, ez = float(endpoint[0]), float(endpoint[1]), float(endpoint[2])
+        vs = self.voxel_size
+        inv_vs = 1.0 / vs
 
-        # DDA setup
+        # Starting and ending voxel (inline _point_to_voxel_key)
+        vx = int(math.floor(ox * inv_vs))
+        vy = int(math.floor(oy * inv_vs))
+        vz = int(math.floor(oz * inv_vs))
+        end_vx = int(math.floor(ex * inv_vs))
+        end_vy = int(math.floor(ey * inv_vs))
+        end_vz = int(math.floor(ez * inv_vs))
+
+        if vx == end_vx and vy == end_vy and vz == end_vz:
+            return []
+
         # Step direction for each axis
-        step = np.sign(direction).astype(np.int32)
-        step[step == 0] = 1  # Avoid zero step
+        step_x = 1 if dx >= 0 else -1
+        step_y = 1 if dy >= 0 else -1
+        step_z = 1 if dz >= 0 else -1
 
         # Distance to next voxel boundary for each axis
-        voxel_min = np.array(current_key, dtype=np.float32) * self.voxel_size
-        voxel_max = voxel_min + self.voxel_size
+        voxel_min_x = vx * vs
+        voxel_min_y = vy * vs
+        voxel_min_z = vz * vs
 
         # t values for next boundary crossing
-        t_max = np.zeros(3, dtype=np.float32)
-        t_delta = np.zeros(3, dtype=np.float32)
-
-        for axis in range(3):
-            if abs(direction[axis]) < 1e-10:
-                t_max[axis] = np.inf
-                t_delta[axis] = np.inf
+        if abs(dx) < 1e-10:
+            t_max_x = float("inf")
+            t_delta_x = float("inf")
+        else:
+            if dx > 0:
+                t_max_x = (voxel_min_x + vs - ox) / dx
             else:
-                if direction[axis] > 0:
-                    t_max[axis] = (voxel_max[axis] - origin[axis]) / direction[axis]
-                else:
-                    t_max[axis] = (voxel_min[axis] - origin[axis]) / direction[axis]
-                t_delta[axis] = self.voxel_size / abs(direction[axis])
+                t_max_x = (voxel_min_x - ox) / dx
+            t_delta_x = vs / abs(dx)
 
-        # Traverse voxels
-        traversed = []
-        max_steps = int(length / self.voxel_size) + 10  # Safety limit
+        if abs(dy) < 1e-10:
+            t_max_y = float("inf")
+            t_delta_y = float("inf")
+        else:
+            if dy > 0:
+                t_max_y = (voxel_min_y + vs - oy) / dy
+            else:
+                t_max_y = (voxel_min_y - oy) / dy
+            t_delta_y = vs / abs(dy)
+
+        if abs(dz) < 1e-10:
+            t_max_z = float("inf")
+            t_delta_z = float("inf")
+        else:
+            if dz > 0:
+                t_max_z = (voxel_min_z + vs - oz) / dz
+            else:
+                t_max_z = (voxel_min_z - oz) / dz
+            t_delta_z = vs / abs(dz)
+
+        # Traverse voxels - unrolled comparisons (no argmin!)
+        traversed: list[tuple[int, int, int]] = []
+        max_steps = int(length / vs) + 10  # Safety limit
 
         for _ in range(max_steps):
-            if current_key == end_key:
+            if vx == end_vx and vy == end_vy and vz == end_vz:
                 break
 
-            traversed.append(current_key)
+            traversed.append((vx, vy, vz))
 
-            # Find axis with smallest t_max (next boundary crossing)
-            axis = int(np.argmin(t_max))
-
-            # Move to next voxel
-            current_key = (
-                current_key[0] + (step[0] if axis == 0 else 0),
-                current_key[1] + (step[1] if axis == 1 else 0),
-                current_key[2] + (step[2] if axis == 2 else 0),
-            )
-            t_max[axis] += t_delta[axis]
+            # Find axis with smallest t_max using direct comparisons
+            if t_max_x < t_max_y:
+                if t_max_x < t_max_z:
+                    vx += step_x
+                    t_max_x += t_delta_x
+                else:
+                    vz += step_z
+                    t_max_z += t_delta_z
+            else:
+                if t_max_y < t_max_z:
+                    vy += step_y
+                    t_max_y += t_delta_y
+                else:
+                    vz += step_z
+                    t_max_z += t_delta_z
 
         return traversed
 
@@ -420,7 +524,7 @@ class VoxelMapSnapshotCodec(Codec[VoxelMapSnapshot]):
 class VoxelMapper:
     """Mapping node that builds a voxel map from WorldPoints."""
 
-    def __init__(self, voxel_size: float = 0.1, snapshot_interval: int = 100):
+    def __init__(self, voxel_size: float = 0.2, snapshot_interval: int = 100):
         """Initialize voxel mapper.
 
         Args:
@@ -512,8 +616,8 @@ async def voxel_mapper_node(
     """
     global _mapper
 
-    voxel_size = 0.15  # meters
-    snapshot_interval = 50  # updates
+    voxel_size = 0.2  # meters
+    snapshot_interval = 25  # updates
 
     if _mapper is None:
         _mapper = VoxelMapper(voxel_size=voxel_size, snapshot_interval=snapshot_interval)

@@ -188,30 +188,29 @@ class TestCreateStatsNode:
 class TestRunStats:
     """Tests for run_stats function."""
 
-    @pytest.mark.asyncio
-    async def test_no_log_files(self, tmp_path: Path):
+    def test_no_log_files(self, tmp_path: Path):
         """Reports no files when directory is empty."""
         output = io.StringIO()
-        await run_stats(tmp_path, output=output)
+        run_stats(tmp_path, output=output)
 
         assert "No log files found" in output.getvalue()
 
-    @pytest.mark.asyncio
-    async def test_with_log_files(self, tmp_path: Path):
+    def test_with_log_files(self, tmp_path: Path):
         """Reads and reports stats from log files."""
         from tinman import ObLogWriter
         from tinman.codecs import StringCodec
 
         # Create a test log
-        async with ObLogWriter(tmp_path) as oblog:
-            write = oblog.get_writer("test_channel", StringCodec())
-            write("message1")
-            write("message2")
-            write("message3")
+        path = tmp_path / "test_channel.blog"
+        codec = StringCodec()
+        with ObLogWriter(path, codec) as w:
+            w.write("message1")
+            w.write("message2")
+            w.write("message3")
 
         # Run stats
         output = io.StringIO()
-        await run_stats(tmp_path, output=output)
+        run_stats(tmp_path, output=output)
 
         result = output.getvalue()
         assert "test_channel" in result

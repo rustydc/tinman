@@ -351,14 +351,20 @@ class ESKF:
         """
         P = self.cov.P
         n = P.shape[0]
+        m = H.shape[0]
 
         # Kalman gain: K = P @ H.T @ (H @ P @ H.T + R)^-1
         PHt = P @ H.T
         S = H @ PHt + R
 
-        # Use solve instead of explicit inverse for better numerical stability
-        # K = PHt @ S^-1  =>  K.T = S^-T @ PHt.T  =>  solve(S.T, PHt.T).T
-        K = np.linalg.solve(S.T, PHt.T).T
+        # For scalar measurement (m=1), S is 1x1 - use scalar division (much faster)
+        if m == 1:
+            S_inv = 1.0 / S[0, 0]
+            K = PHt * S_inv
+        else:
+            # Use solve instead of explicit inverse for better numerical stability
+            # K = PHt @ S^-1  =>  K.T = S^-T @ PHt.T  =>  solve(S.T, PHt.T).T
+            K = np.linalg.solve(S.T, PHt.T).T
 
         # State update (error state)
         dx = K @ z

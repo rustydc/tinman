@@ -462,7 +462,7 @@ def run_viewer_playback(
         graph = Graph.of(viewer.view, l2_decoder)
 
         # Configure for playback - this adds playback nodes for missing channels
-        graph = await create_playback_graph(
+        graph = create_playback_graph(
             graph,
             log_dir,
             speed=speed,

@@ -1,13 +1,12 @@
 """Tests for composite codec utilities."""
 
-import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pytest
 
-from tinman import ObLogWriter, ObLogReader
+from tinman import ObLogReader, ObLogWriter
 from tinman.codecs import (
     BoolCodec,
     DictCodec,
@@ -162,11 +161,10 @@ class TestDictCodec:
         np.testing.assert_array_equal(decoded["array1"], data["array1"])
         assert not decoded["array1"].flags.writeable  # Still zero-copy!
 
-    @pytest.mark.asyncio
-    async def test_dict_codec_with_oblog(self):
+    def test_dict_codec_with_oblog(self):
         """Test DictCodec integration with ObLog."""
         with TemporaryDirectory() as tmpdir:
-            log_dir = Path(tmpdir)
+            log_path = Path(tmpdir) / "records.blog"
 
             # Write
             schema = {
@@ -175,26 +173,25 @@ class TestDictCodec:
             }
             codec = DictCodec(schema)
 
-            async with ObLogWriter(log_dir) as oblog:
-                write = oblog.get_writer("records", codec)
-
-                records = [
-                    {"data": np.array([1, 2, 3]), "label": "first"},
-                    {"data": np.array([4, 5, 6]), "label": "second"},
-                ]
-
+            records = [
+                {"data": np.array([1, 2, 3]), "label": "first"},
+                {"data": np.array([4, 5, 6]), "label": "second"},
+            ]
+            with ObLogWriter(log_path, codec) as writer:
                 for record in records:
-                    write(record)
+                    writer.write(record)
 
-            # Read (no context manager needed)
-            reader = ObLogReader(log_dir)
+            # Read
+            reader = ObLogReader(log_path)
             read_records = []
-            async for _, record in reader.read_channel("records"):
+            for _, record in reader:
                 # Copy arrays to detach from mmap
-                read_records.append({
-                    "data": record["data"].copy(),
-                    "label": record["label"],
-                })
+                read_records.append(
+                    {
+                        "data": record["data"].copy(),
+                        "label": record["label"],
+                    }
+                )
 
             # Verify
             assert len(read_records) == len(records)
@@ -252,11 +249,13 @@ class TestTupleCodec:
 
     def test_tuple_mixed_types(self):
         """Test tuple with mixed types."""
-        codec = TupleCodec([
-            NumpyArrayCodec(),
-            StringCodec(),
-            IntCodec(),
-        ])
+        codec = TupleCodec(
+            [
+                NumpyArrayCodec(),
+                StringCodec(),
+                IntCodec(),
+            ]
+        )
 
         data = (
             np.array([1, 2, 3]),
@@ -462,10 +461,7 @@ class TestDataclassCodec:
         codec = DataclassCodec(SensorReading, schema)
 
         # Encode
-        reading = SensorReading(
-            data=np.array([1, 2, 3], dtype=np.int32),
-            label="sensor_a"
-        )
+        reading = SensorReading(data=np.array([1, 2, 3], dtype=np.int32), label="sensor_a")
         encoded = codec.encode(reading)
 
         # Decode
@@ -504,7 +500,7 @@ class TestDataclassCodec:
             value=3.14,
             valid=True,
             sensor_id="S001",
-            samples=np.array([1.1, 2.2, 3.3])
+            samples=np.array([1.1, 2.2, 3.3]),
         )
         encoded = codec.encode(m)
 
@@ -535,6 +531,7 @@ class TestDataclassCodec:
 
         # Encode with missing optional field using DictCodec directly
         from tinman.codecs import DictCodec
+
         dict_codec = DictCodec(schema, allow_missing=True)
         encoded = dict_codec.encode({"required": "test"})
 
@@ -546,7 +543,7 @@ class TestDataclassCodec:
     @pytest.mark.asyncio
     async def test_dataclass_with_oblog(self):
         """Test DataclassCodec integration with ObLog.
-        
+
         Note: This test doesn't use ObLog's codec pickling because local dataclasses
         can't be pickled. In real usage, dataclasses should be defined at module level.
         """
@@ -584,11 +581,9 @@ class TestDataclassCodec:
             for enc in encoded:
                 event = codec.decode(enc)
                 assert isinstance(event, Event)
-                read_events.append(Event(
-                    data=event.data.copy(),
-                    label=event.label,
-                    count=event.count
-                ))
+                read_events.append(
+                    Event(data=event.data.copy(), label=event.label, count=event.count)
+                )
 
             # Verify
             assert len(read_events) == len(events)

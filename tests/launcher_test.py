@@ -134,9 +134,9 @@ class TestLoggingNode:
         assert log_file.exists()
 
         # Read back and verify (no context manager needed for reader)
-        reader = ObLogReader(tmp_path)
+        reader = ObLogReader(tmp_path / "test_output.blog")
         received = []
-        async for _, msg in reader.read_channel("test_output"):
+        for _, msg in reader:
             received.append(msg)
 
         assert received == messages
@@ -192,7 +192,7 @@ class TestPlayback:
                     break
 
         # Use create_playback_graph - returns a configured Graph
-        graph = await create_playback_graph(Graph.of(live_consumer), tmp_path, speed=float("inf"))
+        graph = create_playback_graph(Graph.of(live_consumer), tmp_path, speed=float("inf"))
         await graph.run()
 
         assert received == messages
@@ -206,7 +206,7 @@ class TestPlayback:
 
         # Should raise when trying to create playback graph for missing channel
         with pytest.raises(FileNotFoundError, match="No log file for channel"):
-            await create_playback_graph(Graph.of(consumer_of_missing), tmp_path)
+            create_playback_graph(Graph.of(consumer_of_missing), tmp_path)
 
 
 class TestPlaybackNode:
@@ -221,8 +221,8 @@ class TestPlaybackNode:
         await run_nodes([producer, logger])
 
         # Now read the codec back (no context manager needed for reader)
-        reader = ObLogReader(tmp_path)
-        codec = await reader.read_codec("test_output")
+        reader = ObLogReader(tmp_path / "test_output.blog")
+        codec = reader.codec()
 
         # Verify it's the right type
         assert isinstance(codec, StringCodec)
@@ -245,7 +245,7 @@ class TestPlaybackNode:
                 received.append(msg)
 
         # Create playback graph - returns a configured Graph
-        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
+        graph = create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
 
         # Verify playback nodes were added (playback_recorded_output)
         node_names = [spec.name for spec in graph.specs]
@@ -276,7 +276,7 @@ class TestPlaybackNode:
                 received.append(msg)
                 timestamps.append(time.time())
 
-        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
+        graph = create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
 
         start = time.time()
         await graph.run()
@@ -294,7 +294,7 @@ class TestPlaybackNode:
             pass
 
         with pytest.raises(FileNotFoundError, match="No log file for channel"):
-            await create_playback_graph(Graph.of(consumer), tmp_path)
+            create_playback_graph(Graph.of(consumer), tmp_path)
 
 
 class TestConvenienceFunctions:
@@ -316,9 +316,9 @@ class TestConvenienceFunctions:
         assert log_file.exists()
 
         # Read back and verify (no context manager needed for reader)
-        reader = ObLogReader(tmp_path)
+        reader = ObLogReader(tmp_path / "test_output.blog")
         logged = []
-        async for _, msg in reader.read_channel("test_output"):
+        for _, msg in reader:
             logged.append(msg)
 
         assert logged == messages
@@ -339,7 +339,7 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
+        graph = create_playback_graph(Graph.of(consumer), tmp_path, speed=float("inf"))
         await graph.run()
 
         assert received == messages
@@ -360,7 +360,7 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
+        graph = create_playback_graph(Graph.of(consumer), tmp_path, speed=2.0)
 
         start = time.time()
         await graph.run()
@@ -391,7 +391,7 @@ class TestConvenienceFunctions:
                 events.append(f"msg:{msg}@{timer_module.time_ns()}")
 
         # Fast-forward playback
-        graph = await create_playback_graph(Graph.of(timed_consumer), tmp_path, speed=float("inf"))
+        graph = create_playback_graph(Graph.of(timed_consumer), tmp_path, speed=float("inf"))
         await graph.run()
 
         assert len(events) == 3
@@ -424,9 +424,7 @@ class TestConvenienceFunctions:
                 sleep_completed = True
 
         # Fast-forward should complete quickly despite sleep calls
-        graph = await create_playback_graph(
-            Graph.of(sleeping_consumer), tmp_path, speed=float("inf")
-        )
+        graph = create_playback_graph(Graph.of(sleeping_consumer), tmp_path, speed=float("inf"))
 
         start = time.time()
         await graph.run()
@@ -445,9 +443,7 @@ class TestConvenienceFunctions:
         producer = make_producer_node("test", messages)
         consumer, received = make_consumer_node("test_output", len(messages))
 
-        graph = await create_playback_graph(
-            Graph.of(producer, consumer), tmp_path, speed=float("inf")
-        )
+        graph = create_playback_graph(Graph.of(producer, consumer), tmp_path, speed=float("inf"))
 
         await graph.run()
         assert received == messages
@@ -476,7 +472,7 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(
+        graph = create_playback_graph(
             Graph.of(consumer),
             tmp_path,
             speed=float("inf"),
@@ -512,7 +508,7 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(
+        graph = create_playback_graph(
             Graph.of(consumer),
             tmp_path,
             speed=float("inf"),
@@ -548,7 +544,7 @@ class TestConvenienceFunctions:
             async for msg in inp:
                 received.append(msg)
 
-        graph = await create_playback_graph(
+        graph = create_playback_graph(
             Graph.of(consumer),
             tmp_path,
             speed=float("inf"),

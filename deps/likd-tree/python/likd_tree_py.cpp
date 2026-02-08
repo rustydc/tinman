@@ -163,6 +163,41 @@ PYBIND11_MODULE(likd_tree, m) {
              },
              py::arg("queries"), py::arg("k"))
         
+        .def("has_points_within_radius",
+             [](const KDTree<PointType>& tree, py::object queries_obj, float radius) {
+                 auto queries_array = py::array_t<float>::ensure(queries_obj);
+                 auto buf = queries_array.request();
+                 if (buf.ndim != 2 || buf.shape[1] != 3) {
+                     throw std::runtime_error("Input array must be Nx3");
+                 }
+                 
+                 float* ptr = static_cast<float*>(buf.ptr);
+                 PointVector<PointType> queries;
+                 queries.reserve(buf.shape[0]);
+                 
+                 for (size_t i = 0; i < buf.shape[0]; ++i) {
+                     queries.push_back(PointType(
+                         ptr[i * 3],
+                         ptr[i * 3 + 1],
+                         ptr[i * 3 + 2]
+                     ));
+                 }
+                 
+                 std::vector<bool> results;
+                 tree.hasPointsWithinRadius(queries, radius, results);
+                 
+                 // Convert to numpy bool array
+                 auto result_array = py::array_t<bool>(results.size());
+                 auto result_buf = result_array.request();
+                 bool* result_ptr = static_cast<bool*>(result_buf.ptr);
+                 for (size_t i = 0; i < results.size(); ++i) {
+                     result_ptr[i] = results[i];
+                 }
+                 return result_array;
+             },
+             py::arg("queries"), py::arg("radius"),
+             "Check if any point exists within radius of each query point. Returns bool array.")
+        
         .def("size", &KDTree<PointType>::size);
 }
 

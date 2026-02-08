@@ -1,13 +1,11 @@
 """Tests for NumpyArrayCodec."""
 
-import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import pytest
 
-from tinman import ObLogWriter, ObLogReader
+from tinman import ObLogReader, ObLogWriter
 from tinman.codecs import NumpyArrayCodec
 
 
@@ -18,10 +16,10 @@ class TestNumpyArrayCodec:
         """Test encoding and decoding 1D arrays."""
         codec = NumpyArrayCodec()
         arr = np.array([1, 2, 3, 4, 5], dtype=np.int32)
-        
+
         encoded = codec.encode(arr)
         decoded = codec.decode(encoded)
-        
+
         np.testing.assert_array_equal(arr, decoded)
         assert decoded.dtype == arr.dtype
         assert decoded.shape == arr.shape
@@ -30,10 +28,10 @@ class TestNumpyArrayCodec:
         """Test encoding and decoding 2D arrays."""
         codec = NumpyArrayCodec()
         arr = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
-        
+
         encoded = codec.encode(arr)
         decoded = codec.decode(encoded)
-        
+
         np.testing.assert_array_equal(arr, decoded)
         assert decoded.dtype == arr.dtype
         assert decoded.shape == arr.shape
@@ -41,7 +39,7 @@ class TestNumpyArrayCodec:
     def test_encode_decode_various_dtypes(self):
         """Test different numpy dtypes."""
         codec = NumpyArrayCodec()
-        
+
         test_cases = [
             np.array([1, 2, 3], dtype=np.int8),
             np.array([1, 2, 3], dtype=np.int16),
@@ -51,54 +49,50 @@ class TestNumpyArrayCodec:
             np.array([1.0, 2.0, 3.0], dtype=np.float64),
             np.array([True, False, True], dtype=np.bool_),
         ]
-        
+
         for arr in test_cases:
             encoded = codec.encode(arr)
             decoded = codec.decode(encoded)
             np.testing.assert_array_equal(arr, decoded)
             assert decoded.dtype == arr.dtype
 
-    async def test_oblog_integration(self):
+    def test_oblog_integration(self):
         """Test NumpyArrayCodec with ObLog."""
         with TemporaryDirectory() as tmpdir:
-            log_dir = Path(tmpdir)
-            
+            log_path = Path(tmpdir) / "arrays.blog"
+
             # Write arrays
-            async with ObLogWriter(log_dir) as oblog:
-                write = oblog.get_writer("arrays", NumpyArrayCodec())
-                
-                arrays = [
-                    np.array([1, 2, 3], dtype=np.int32),
-                    np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64),
-                ]
-                
+            arrays = [
+                np.array([1, 2, 3], dtype=np.int32),
+                np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64),
+            ]
+            with ObLogWriter(log_path, NumpyArrayCodec()) as writer:
                 for arr in arrays:
-                    write(arr)
-            
-            # Read arrays (no context manager needed)
-            reader = ObLogReader(log_dir)
+                    writer.write(arr)
+
+            # Read arrays
+            reader = ObLogReader(log_path)
             read_arrays = []
-            async for _, arr in reader.read_channel("arrays"):
+            for _, arr in reader:
                 read_arrays.append(arr.copy())  # Copy to verify
-            
+
             # Verify
             assert len(read_arrays) == len(arrays)
             for orig, read in zip(arrays, read_arrays):
                 np.testing.assert_array_equal(orig, read)
 
-    async def test_zero_copy_view(self):
+    def test_zero_copy_view(self):
         """Verify decoded arrays are views."""
         with TemporaryDirectory() as tmpdir:
-            log_dir = Path(tmpdir)
-            
+            log_path = Path(tmpdir) / "arrays.blog"
+
             # Write
-            async with ObLogWriter(log_dir) as oblog:
-                write = oblog.get_writer("arrays", NumpyArrayCodec())
-                write(np.array([1, 2, 3], dtype=np.int32))
-            
+            with ObLogWriter(log_path, NumpyArrayCodec()) as writer:
+                writer.write(np.array([1, 2, 3], dtype=np.int32))
+
             # Read
-            reader = ObLogReader(log_dir)
-            async for _, arr in reader.read_channel("arrays"):
+            reader = ObLogReader(log_path)
+            for _, arr in reader:
                 # Should be a view
                 assert arr.base is not None
                 # Should be read-only
@@ -108,10 +102,10 @@ class TestNumpyArrayCodec:
         """Test encoding/decoding empty arrays."""
         codec = NumpyArrayCodec()
         arr = np.array([], dtype=np.float64)
-        
+
         encoded = codec.encode(arr)
         decoded = codec.decode(encoded)
-        
+
         np.testing.assert_array_equal(arr, decoded)
         assert decoded.dtype == arr.dtype
         assert decoded.shape == arr.shape
@@ -120,10 +114,10 @@ class TestNumpyArrayCodec:
         """Test encoding/decoding large arrays."""
         codec = NumpyArrayCodec()
         arr = np.random.rand(1000, 1000).astype(np.float32)
-        
+
         encoded = codec.encode(arr)
         decoded = codec.decode(encoded)
-        
+
         np.testing.assert_array_equal(arr, decoded)
         assert decoded.dtype == arr.dtype
         assert decoded.shape == arr.shape

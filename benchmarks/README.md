@@ -41,7 +41,6 @@ uv run pytest benchmarks/ --benchmark-only
 - Memoryview vs copy overhead
 - Read throughput (MB/s)
 - BlobLogReader callbacks
-- amerge multi-channel merging
 - Batch size impact
 
 **Codec Performance** (`bench_codecs.py`):

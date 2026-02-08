@@ -84,6 +84,15 @@ class KDTree {
                          std::vector<std::vector<PointType>>& results,
                          std::vector<std::vector<float>>& distances) const;
   
+  // Fast radius check: does any point exist within radius of query?
+  // Returns early as soon as a point is found - much faster than k-NN for occupancy checks.
+  bool hasPointWithinRadius(const PointType& query, float radius) const;
+  
+  // Batch radius check: for each query, is there any point within radius?
+  // Returns vector of bools corresponding to each query point.
+  void hasPointsWithinRadius(const PointVector<PointType>& queries, float radius,
+                             std::vector<bool>& results) const;
+
   int size() const;
 
  private:
@@ -99,6 +108,7 @@ class KDTree {
                                float& best_dist2) const;
   void kNearestNeighborInternal(Node* node, const PointType& query, int k,
                                 std::vector<std::pair<float, const PointType*>>& heap) const;
+  bool hasPointWithinRadiusInternal(Node* node, const PointType& query, float radius2) const;
   bool checkAncestorNeedsRebuild(Node* node) const;
   void backgroundRebuild(std::vector<Node*> nodes_to_rebuild);
   void insertPendingPoints();
@@ -463,6 +473,63 @@ void KDTree<PointType, Traits>::kNearestNeighborInternal(
   
   if (far && far->aabb.sqrDist(query) < worst_dist2)
     kNearestNeighborInternal(far, query, k, heap);
+}
+
+template <typename PointType, typename Traits>
+bool KDTree<PointType, Traits>::hasPointWithinRadius(const PointType& query, float radius) const {
+  std::shared_lock<std::shared_mutex> lock(tree_mutex_);
+  if (root_ == nullptr) return false;
+  return hasPointWithinRadiusInternal(root_, query, radius * radius);
+}
+
+template <typename PointType, typename Traits>
+void KDTree<PointType, Traits>::hasPointsWithinRadius(
+    const PointVector<PointType>& queries, float radius,
+    std::vector<bool>& results) const {
+  std::shared_lock<std::shared_mutex> lock(tree_mutex_);
+  
+  results.resize(queries.size());
+  if (root_ == nullptr) {
+    std::fill(results.begin(), results.end(), false);
+    return;
+  }
+  
+  float radius2 = radius * radius;
+  std::vector<size_t> indices(queries.size());
+  std::iota(indices.begin(), indices.end(), 0);
+  
+  std::for_each(TREE_PAR, indices.begin(), indices.end(), [&](size_t i) {
+    results[i] = hasPointWithinRadiusInternal(root_, queries[i], radius2);
+  });
+}
+
+template <typename PointType, typename Traits>
+bool KDTree<PointType, Traits>::hasPointWithinRadiusInternal(
+    Node* node, const PointType& query, float radius2) const {
+  if (!node) return false;
+  
+  // Check if this node's point is within radius
+  float d2 = Traits::sqrDist(node->point, query);
+  if (d2 <= radius2) return true;  // Found one! Early exit.
+  
+  // Use splitting plane to decide search order
+  int ax = node->axis;
+  float qv = Traits::coord(query, ax);
+  float nv = Traits::coord(node->point, ax);
+  Node* near = qv < nv ? node->left : node->right;
+  Node* far = qv < nv ? node->right : node->left;
+  
+  // Search near side first (more likely to find hit)
+  if (near && hasPointWithinRadiusInternal(near, query, radius2))
+    return true;
+  
+  // Only search far side if its AABB intersects the search sphere
+  if (far && far->aabb.sqrDist(query) <= radius2) {
+    if (hasPointWithinRadiusInternal(far, query, radius2))
+      return true;
+  }
+  
+  return false;
 }
 
 template <typename PointType, typename Traits>

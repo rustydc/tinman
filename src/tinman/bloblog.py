@@ -1,277 +1,188 @@
-"""Tinman binary log format and I/O implementation."""
+"""Tinman binary log format and I/O implementation.
+
+Single-file, synchronous primitives. Multi-channel orchestration and async
+wrappers live in oblog.py / recording.py / playback.py.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import mmap
 import os
 import struct
 import weakref
-from collections.abc import AsyncGenerator, Buffer, Callable
-from heapq import heappop, heappush
+from collections.abc import Buffer, Generator
 from pathlib import Path
-from time import time_ns
 from typing import BinaryIO
 
 HEADER_STRUCT = struct.Struct("<QQ")
+HEADER_SIZE = HEADER_STRUCT.size  # 16
 
-# Get IOV_MAX from system, fallback to POSIX minimum (16) if unavailable
+_DEFAULT_BUFFER_SIZE = 10 << 20  # 10 MiB
+
+# IOV_MAX for writev batching
 try:
-    IOV_MAX = os.sysconf("SC_IOV_MAX")
+    _IOV_MAX = os.sysconf("SC_IOV_MAX")
 except (AttributeError, ValueError, OSError):
-    IOV_MAX = 16  # POSIX minimum guaranteed
+    _IOV_MAX = 16  # POSIX minimum
 
 
 class BlobLogWriter:
-    """Write-only binary log directory.
+    """Single-file synchronous binary log writer with buffered writev.
 
-    Each channel is a separate .blog file storing (timestamp, raw bytes) records.
-    
-    Use as an async context manager to ensure proper cleanup:
-    
-        async with BlobLogWriter(Path("logs")) as writer:
-            write = writer.get_writer("channel")
-            write(b"data")
+    Records are accumulated in memory and flushed to disk via ``os.writev()``
+    when the buffer fills or on ``close()``.  This amortises syscall overhead
+    across many small writes while keeping the API synchronous.
+
+    Example:
+        with BlobLogWriter(Path("channel.blog")) as w:
+            w.write(time_ns(), data)
     """
 
-    def __init__(self, log_dir: Path, clear: bool = True):
-        """Initialize a BlobLogWriter.
-        
-        Args:
-            log_dir: Directory to store log files.
-            clear: If True (default), remove existing .blog files on first write.
-        """
-        self.log_dir = log_dir
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        self._queues: dict[str, asyncio.Queue[tuple[int, Buffer] | None]] = {}
-        self._tasks: dict[str, asyncio.Task] = {}
-        self._clear = clear
-        self._cleared = False
+    def __init__(self, path: Path, *, buffer_size: int = _DEFAULT_BUFFER_SIZE) -> None:
+        """Open *path* for appending records.
 
-    async def __aenter__(self) -> "BlobLogWriter":
+        Args:
+            path: File to write to (created if needed, appended if exists).
+            buffer_size: Flush threshold in bytes (default 10 MiB).
+                         Pass 0 for unbuffered (one writev per write).
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd: int | None = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        self._chunks: list[Buffer] = []
+        self._buffered = 0
+        self._buffer_size = buffer_size
+
+    # -- context manager --------------------------------------------------
+
+    def __enter__(self) -> BlobLogWriter:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        await self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
-    def get_writer(self, channel: str) -> Callable[[Buffer], None]:
-        """Get a write function for a channel.
+    # -- public API --------------------------------------------------------
 
-        Returns the same writer if called multiple times for the same channel.
-        The returned function captures the current wall-clock time when called.
-        
-        On the first call to get_writer (if clear=True), all existing .blog 
-        files in the directory are removed to ensure a fresh recording session.
-        
-        See also: get_writer_with_time() for explicit timestamp control.
-        """
-        # Clear existing logs on first writer to avoid appending to stale data
-        if self._clear and not self._cleared:
-            for blog_file in self.log_dir.glob("*.blog"):
-                blog_file.unlink()
-            self._cleared = True
-        
-        if channel not in self._queues:
-            queue: asyncio.Queue[tuple[int, Buffer] | None] = asyncio.Queue()
-            self._queues[channel] = queue
-            path = self.log_dir / f"{channel}.blog"
-            self._tasks[channel] = asyncio.create_task(self._writer_task(path, queue))
+    def write(self, timestamp_ns: int, data: Buffer) -> None:
+        """Buffer a single record.  Flushes automatically when full."""
+        mv = memoryview(data)
+        self._chunks.append(HEADER_STRUCT.pack(timestamp_ns, len(mv)))
+        self._chunks.append(mv)
+        self._buffered += HEADER_SIZE + len(mv)
+        if self._buffered >= self._buffer_size:
+            self.flush()
 
-        queue = self._queues[channel]
+    def flush(self) -> None:
+        """Flush buffered records to disk via writev."""
+        chunks = self._chunks
+        if not chunks:
+            return
+        fd = self._fd
+        for i in range(0, len(chunks), _IOV_MAX):
+            os.writev(fd, chunks[i : i + _IOV_MAX])
+        self._chunks = []
+        self._buffered = 0
 
-        def write(data: Buffer) -> None:
-            queue.put_nowait((time_ns(), data))
-
-        return write
-
-    def get_writer_with_time(self, channel: str) -> Callable[[int, Buffer], None]:
-        """Get a write function that accepts an explicit timestamp.
-
-        Like get_writer(), but the returned function takes (timestamp_ns, data)
-        instead of just (data). Use this when you need to preserve timestamps
-        from another source (e.g., message publish times).
-        
-        Args:
-            channel: Channel name.
-            
-        Returns:
-            A callable that takes (timestamp_ns: int, data: Buffer).
-        """
-        # Ensure channel queue exists (reuse get_writer's setup logic)
-        if self._clear and not self._cleared:
-            for blog_file in self.log_dir.glob("*.blog"):
-                blog_file.unlink()
-            self._cleared = True
-        
-        if channel not in self._queues:
-            queue: asyncio.Queue[tuple[int, Buffer] | None] = asyncio.Queue()
-            self._queues[channel] = queue
-            path = self.log_dir / f"{channel}.blog"
-            self._tasks[channel] = asyncio.create_task(self._writer_task(path, queue))
-
-        queue = self._queues[channel]
-
-        def write(timestamp_ns: int, data: Buffer) -> None:
-            queue.put_nowait((timestamp_ns, data))
-
-        return write
-
-    async def _writer_task(
-        self, path: Path, queue: asyncio.Queue[tuple[int, Buffer] | None]
-    ) -> None:
-        """Background task that writes queued data to disk."""
-        fd = await asyncio.to_thread(os.open, path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-
-                # Batch all pending items
-                items = [item]
-                while not queue.empty():
-                    item = queue.get_nowait()
-                    if item is None:
-                        break
-                    items.append(item)
-
-                # Write all at once, respecting IOV_MAX limit
-                chunks = []
-                for time, data in items:
-                    data_mv = memoryview(data)
-                    chunks.append(HEADER_STRUCT.pack(time, len(data_mv)))
-                    chunks.append(data_mv)
-
-                # writev has a limit (IOV_MAX), so batch if needed
-                for i in range(0, len(chunks), IOV_MAX):
-                    await asyncio.to_thread(os.writev, fd, chunks[i : i + IOV_MAX])
-
-                if item is None:
-                    break
-        finally:
-            await asyncio.to_thread(os.close, fd)
-
-    async def close(self) -> None:
-        """Close all channels and flush pending writes."""
-        for queue in self._queues.values():
-            queue.put_nowait(None)
-        for task in self._tasks.values():
-            await task
-        self._queues.clear()
-        self._tasks.clear()
+    def close(self) -> None:
+        """Flush remaining records and close the file descriptor."""
+        if self._fd is not None:
+            self.flush()
+            os.close(self._fd)
+            self._fd = None
 
 
 class BlobLogReader:
-    """Read-only binary log directory.
+    """Single-file synchronous binary log reader (mmap-backed).
 
-    Each channel is a separate .blog file storing (timestamp, raw bytes) records.
-    No explicit cleanup needed - resources are cleaned via finalizers.
-    
+    Yields (timestamp_ns, memoryview) tuples. The memoryview slices remain
+    valid as long as *any* reference to them (or the reader) is alive.
+
     Example:
-        reader = BlobLogReader(Path("logs"))
-        async for timestamp, data in reader.read_channel("camera"):
-            process(data)
+        with BlobLogReader(Path("channel.blog")) as r:
+            for ts, data in r:
+                process(data)
     """
 
-    def __init__(self, log_dir: Path):
-        """Initialize a BlobLogReader.
-        
-        Args:
-            log_dir: Directory containing log files.
-        """
-        self.log_dir = log_dir
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._f: BinaryIO | None = None
+        self._mm: mmap.mmap | None = None
+        self._mv: memoryview | None = None
 
-    def read_channel(self, channel: str) -> AsyncGenerator[tuple[int, memoryview], None]:
-        """Read all records from a channel, yielding (timestamp, data) tuples.
+    # -- context manager --------------------------------------------------
 
-        The memoryview slices remain valid as long as they are referenced.
-        Resources are cleaned up via finalizer when no longer needed.
-        """
-        return _read_channel(self.log_dir / f"{channel}.blog")
+    def __enter__(self) -> BlobLogReader:
+        self._open()
+        return self
 
-    def channels(self) -> list[str]:
-        """List all available channels in this log directory."""
-        return [f.stem for f in self.log_dir.glob("*.blog")]
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
+    # -- iteration ---------------------------------------------------------
 
-async def _read_channel(path: Path) -> AsyncGenerator[tuple[int, memoryview], None]:
-    """Read all records from a .blog file."""
-    f = await asyncio.to_thread(open, path, "rb")
-    mm = await asyncio.to_thread(mmap.mmap, f.fileno(), 0, access=mmap.ACCESS_READ)
-    mv = memoryview(mm)
+    def __iter__(self) -> Generator[tuple[int, memoryview], None, None]:
+        """Iterate all records, yielding (timestamp_ns, data)."""
+        if self._mm is None:
+            self._open()
+        assert self._mm is not None and self._mv is not None
+        mm = self._mm
+        mv = self._mv
+        offset = 0
+        size = len(mm)
+        while offset < size:
+            if size - offset < 16:
+                raise ValueError(
+                    f"Truncated header in {self._path}: expected 16 bytes, got {size - offset}"
+                )
+            time, data_len = HEADER_STRUCT.unpack_from(mm, offset)
+            offset += 16
+            if size - offset < data_len:
+                raise ValueError(
+                    f"Truncated data in {self._path}: "
+                    f"expected {data_len} bytes, got {size - offset}"
+                )
+            data = mv[offset : offset + data_len]  # zero-copy slice
+            offset += data_len
+            yield time, data
 
-    # Set up finalizer to clean up when memoryview is garbage collected
-    weakref.finalize(mv, _close_mmap, mv, mm, f)
+    # -- internals ---------------------------------------------------------
 
-    offset = 0
-    size = len(mm)
-    batch_size = 1000  # Yield to event loop periodically
-    count = 0
+    def _open(self) -> None:
+        self._f = open(self._path, "rb")
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._mv = memoryview(self._mm)
+        # Safety net: clean up if user forgets close()
+        weakref.finalize(self, _close_mmap, self._mv, self._mm, self._f)
 
-    while offset < size:
-        if size - offset < 16:
-            raise ValueError(
-                f"Truncated header in {path}: expected 16 bytes, got {size - offset}"
-            )
-        time, data_len = HEADER_STRUCT.unpack_from(mm, offset)
-        offset += 16
-        if size - offset < data_len:
-            raise ValueError(
-                f"Truncated data in {path}: expected {data_len} bytes, got {size - offset}"
-            )
-        data = mv[offset : offset + data_len]  # zero-copy memoryview slice
-        offset += data_len
-        yield time, data
-        count += 1
-        if count % batch_size == 0:
-            await asyncio.sleep(0)  # Yield to event loop
+    def close(self) -> None:
+        """Release mmap resources."""
+        if self._mv is not None:
+            try:
+                self._mv.release()
+            except BufferError:
+                pass
+            self._mv = None
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except BufferError:
+                pass
+            self._mm = None
+        if self._f is not None:
+            self._f.close()
+            self._f = None
 
 
 def _close_mmap(mv: memoryview, mm: mmap.mmap, f: BinaryIO) -> None:
-    """Weak reference callback to close mmap resources.
-    
-    Silently handles BufferError if derived views still exist, as this
-    can happen during error unwinding when slices haven't been released yet.
+    """Weak-ref callback to close mmap resources.
+
+    Silently handles BufferError when derived views still exist.
     """
     try:
         mv.release()
     except BufferError:
-        pass  # Derived views still exist, they'll clean up eventually
+        pass
     try:
         mm.close()
     except BufferError:
-        pass  # mmap still has exported pointers
+        pass
     f.close()
-
-
-async def amerge[T](
-    *iterables: AsyncGenerator[tuple[int, T], None],
-) -> AsyncGenerator[tuple[int, int, T], None]:
-    """Merge async iterables in sorted order by timestamp.
-
-    Yields (source_index, timestamp, item) tuples.
-
-    Note: Items are held briefly until yielded. Callers should consume each item
-    before the next iteration to avoid holding references.
-    """
-    # Each heap entry: (time, source_index, item, iterator)
-    # We must store item because we've already consumed it from the iterator
-    heap: list[tuple[int, int, T, AsyncGenerator[tuple[int, T], None]]] = []
-
-    for i, it in enumerate(iterables):
-        try:
-            time, item = await anext(it)
-            heappush(heap, (time, i, item, it))
-        except StopAsyncIteration:
-            pass
-
-    while heap:
-        time, i, item, it = heappop(heap)
-        yield i, time, item
-        # Clear reference to item before fetching next
-        del item
-        try:
-            time, next_item = await anext(it)
-            heappush(heap, (time, i, next_item, it))
-        except StopAsyncIteration:
-            pass

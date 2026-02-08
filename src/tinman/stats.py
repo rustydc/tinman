@@ -368,7 +368,7 @@ def create_stats_node(
     )
 
 
-async def run_stats(
+def run_stats(
     log_dir: Path,
     output: TextIO = sys.stdout,
 ) -> None:
@@ -383,7 +383,7 @@ async def run_stats(
         output: File to print stats to (default: stdout).
 
     Example:
-        >>> await run_stats(Path("webcam_logs"))
+        >>> run_stats(Path("webcam_logs"))
         Channel  Count        Hz
         -------------------------
         camera     100     30.00
@@ -405,15 +405,12 @@ async def run_stats(
     for channel in channels:
         collector.channels[channel] = ChannelStats(name=channel)
 
-    async def collect_channel(channel: str) -> None:
-        """Collect stats for a single channel."""
-        reader = ObLogReader(log_dir)
-        async for timestamp, _item in reader.read_channel(channel):
+    for channel in channels:
+        path = log_dir / f"{channel}.blog"
+        reader = ObLogReader(path)
+        for timestamp, _item in reader:
             collector.record(channel, timestamp, time.time_ns())
-
-    async with asyncio.TaskGroup() as tg:
-        for channel in channels:
-            tg.create_task(collect_channel(channel))
+        reader.close()
 
     collector.print_stats(file=output)
 

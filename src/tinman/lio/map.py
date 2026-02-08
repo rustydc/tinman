@@ -74,7 +74,7 @@ class LioMap:
         self,
         voxel_size: float = 0.5,
         k_neighbors: int = 5,
-        plane_threshold: float = 0.1,  # Tightened from 0.1 to reject noisy planes (glass, etc)
+        plane_threshold: float = 0.1,
         max_dist: float = 2.2,  # Point-LIO uses sqrt(5) ≈ 2.24m
         points_capacity: int = 500_000,  # Pre-allocate for this many points
     ):
@@ -99,7 +99,7 @@ class LioMap:
         self._view_dirs: NDArray[np.float32] = np.empty((points_capacity, 3), dtype=np.float32)
         self._num_points = 0
         self._has_view_dirs = False
-        
+
         self._lock = Lock()
         self._initialized = False
 
@@ -122,18 +122,18 @@ class LioMap:
 
         with self._lock:
             self.tree.build(downsampled)
-            
+
             # Ensure capacity
             if n > self._points_capacity:
                 self._grow_capacity(n * 2)
-            
+
             self._points[:n] = downsampled
             self._num_points = n
-            
+
             if view_dirs is not None:
                 self._view_dirs[:n] = view_dirs
                 self._has_view_dirs = True
-            
+
             self._initialized = True
 
         return n
@@ -141,14 +141,14 @@ class LioMap:
     def _grow_capacity(self, new_capacity: int) -> None:
         """Grow pre-allocated arrays to new capacity. Must hold lock."""
         new_points = np.empty((new_capacity, 3), dtype=np.float32)
-        new_points[:self._num_points] = self._points[:self._num_points]
+        new_points[: self._num_points] = self._points[: self._num_points]
         self._points = new_points
-        
+
         new_view_dirs = np.empty((new_capacity, 3), dtype=np.float32)
         if self._has_view_dirs:
-            new_view_dirs[:self._num_points] = self._view_dirs[:self._num_points]
+            new_view_dirs[: self._num_points] = self._view_dirs[: self._num_points]
         self._view_dirs = new_view_dirs
-        
+
         self._points_capacity = new_capacity
 
     @property
@@ -169,7 +169,7 @@ class LioMap:
         with self._lock:
             if not self._initialized:
                 return None
-            return self._points[:self._num_points].copy()
+            return self._points[: self._num_points].copy()
 
     def find_correspondences_batch(
         self,
@@ -220,8 +220,8 @@ class LioMap:
                 points_world.astype(np.float32), k_query
             )
             # Get sliced views of the actual data
-            map_points = self._points[:self._num_points]
-            map_view_dirs = self._view_dirs[:self._num_points] if self._has_view_dirs else None
+            map_points = self._points[: self._num_points]
+            map_view_dirs = self._view_dirs[: self._num_points] if self._has_view_dirs else None
 
         # Filter neighbors by view direction compatibility if we have view dirs
         if map_view_dirs is not None and query_view_dirs is not None:
@@ -370,15 +370,11 @@ class LioMap:
                 points_to_add = downsampled
                 views_to_add = view_dirs
             else:
-                # Find nearest neighbor for each point
-                dists, _ = self.tree.k_nearest_neighbors(downsampled, 1)
-                nearest_dists = dists[:, 0]
-
-                # A voxel is "occupied" if nearest neighbor is within voxel diagonal
-                # Voxel diagonal = sqrt(3) * voxel_size ≈ 1.732 * voxel_size
-                # Point-LIO uses 0.5 * voxel_size (half voxel) for the check
+                # Check which voxels are already occupied using radius query
+                # (early-exit optimization). Occupied if any point within half voxel size.
                 voxel_radius = 0.5 * self.voxel_size
-                unoccupied_mask = nearest_dists > voxel_radius
+                occupied = self.tree.has_points_within_radius(downsampled, voxel_radius)
+                unoccupied_mask = ~occupied
 
                 points_to_add = downsampled[unoccupied_mask]
                 views_to_add = view_dirs[unoccupied_mask] if view_dirs is not None else None
@@ -394,14 +390,14 @@ class LioMap:
 
             # Add to k-d tree
             self.tree.add_points(points_to_add)
-            
+
             # Add to pre-allocated arrays using slice assignment (fast!)
-            self._points[self._num_points:new_total] = points_to_add
-            
+            self._points[self._num_points : new_total] = points_to_add
+
             if views_to_add is not None:
-                self._view_dirs[self._num_points:new_total] = views_to_add
+                self._view_dirs[self._num_points : new_total] = views_to_add
                 self._has_view_dirs = True
-            
+
             self._num_points = new_total
 
         return n_add
@@ -445,16 +441,20 @@ class LioMap:
         unique_keys, inverse_indices = np.unique(voxel_keys, return_inverse=True)
         n_voxels = len(unique_keys)
 
-        # Accumulate sums per voxel
-        centroids = np.zeros((n_voxels, 3), dtype=np.float64)
-        np.add.at(centroids, inverse_indices, points)
-
         # Count points per voxel
         counts = np.bincount(inverse_indices, minlength=n_voxels)
 
+        # Accumulate sums per voxel using bincount (much faster than add.at)
+        centroids = np.column_stack(
+            [
+                np.bincount(inverse_indices, weights=points[:, 0], minlength=n_voxels),
+                np.bincount(inverse_indices, weights=points[:, 1], minlength=n_voxels),
+                np.bincount(inverse_indices, weights=points[:, 2], minlength=n_voxels),
+            ]
+        )
+
         # Compute mean (centroid)
-        centroids /= counts[:, np.newaxis]
-        centroids = centroids.astype(np.float32)
+        centroids = (centroids / counts[:, np.newaxis]).astype(np.float32)
 
         # Compute view directions if origin provided
         view_dirs: NDArray[np.float32] | None = None
@@ -465,9 +465,20 @@ class LioMap:
             view_norms = np.maximum(view_norms, 1e-6)
             normalized_views = view_vecs / view_norms  # [N, 3]
 
-            # Average view direction per voxel
-            voxel_view_dirs = np.zeros((n_voxels, 3), dtype=np.float64)
-            np.add.at(voxel_view_dirs, inverse_indices, normalized_views)
+            # Average view direction per voxel using bincount (faster than add.at)
+            voxel_view_dirs = np.column_stack(
+                [
+                    np.bincount(
+                        inverse_indices, weights=normalized_views[:, 0], minlength=n_voxels
+                    ),
+                    np.bincount(
+                        inverse_indices, weights=normalized_views[:, 1], minlength=n_voxels
+                    ),
+                    np.bincount(
+                        inverse_indices, weights=normalized_views[:, 2], minlength=n_voxels
+                    ),
+                ]
+            )
             voxel_view_dirs /= counts[:, np.newaxis]
 
             # Re-normalize the averaged directions

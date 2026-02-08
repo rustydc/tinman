@@ -52,7 +52,7 @@ else:
     print("Warning: Eigen not found, build may fail")
 
 # Compiler flags - need experimental library for std::execution on macOS
-extra_compile_args = ["-std=c++17", "-O3"]
+extra_compile_args = ["-std=c++17", "-O3", "-DLIKD_TREE_USE_TBB"]
 extra_link_args = []
 
 if platform.system() == "Darwin":

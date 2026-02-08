@@ -84,6 +84,10 @@ class KDTree {
                          std::vector<std::vector<PointType>>& results,
                          std::vector<std::vector<float>>& distances) const;
   
+  // Check if any point exists within radius of each query point (early-exit optimization)
+  void hasPointsWithinRadius(const PointVector<PointType>& queries, float radius,
+                             std::vector<bool>& results) const;
+  
   int size() const;
 
  private:
@@ -99,6 +103,7 @@ class KDTree {
                                float& best_dist2) const;
   void kNearestNeighborInternal(Node* node, const PointType& query, int k,
                                 std::vector<std::pair<float, const PointType*>>& heap) const;
+  bool hasPointWithinRadiusInternal(Node* node, const PointType& query, float radius2) const;
   bool checkAncestorNeedsRebuild(Node* node) const;
   void backgroundRebuild(std::vector<Node*> nodes_to_rebuild);
   void insertPendingPoints();
@@ -550,4 +555,53 @@ void KDTree<PointType, Traits>::insertPendingPoints() {
     }
     std::this_thread::yield();
   }
+}
+
+// hasPointsWithinRadius: batch radius check with early exit
+template <typename PointType, typename Traits>
+void KDTree<PointType, Traits>::hasPointsWithinRadius(
+    const PointVector<PointType>& queries, float radius,
+    std::vector<bool>& results) const {
+  results.resize(queries.size());
+  float radius2 = radius * radius;
+  
+  std::shared_lock<std::shared_mutex> lock(tree_mutex_);
+  
+  std::vector<size_t> indices(queries.size());
+  std::iota(indices.begin(), indices.end(), 0);
+  
+  std::for_each(TREE_PAR, indices.begin(), indices.end(), [&](size_t i) {
+    results[i] = hasPointWithinRadiusInternal(root_, queries[i], radius2);
+  });
+}
+
+// Internal recursive search with early exit - returns true immediately when found
+template <typename PointType, typename Traits>
+bool KDTree<PointType, Traits>::hasPointWithinRadiusInternal(
+    Node* node, const PointType& query, float radius2) const {
+  if (!node)
+    return false;
+  
+  // Check current node
+  float d2 = Traits::sqrDist(node->point, query);
+  if (d2 <= radius2)
+    return true;  // Early exit!
+  
+  int ax = node->axis;
+  float qv = Traits::coord(query, ax);
+  float nv = Traits::coord(node->point, ax);
+  Node* near = qv < nv ? node->left : node->right;
+  Node* far = qv < nv ? node->right : node->left;
+  
+  // Check near side first
+  if (near && hasPointWithinRadiusInternal(near, query, radius2))
+    return true;
+  
+  // Only check far side if AABB is within radius
+  if (far && far->aabb.sqrDist(query) <= radius2) {
+    if (hasPointWithinRadiusInternal(far, query, radius2))
+      return true;
+  }
+  
+  return false;
 }

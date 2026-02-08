@@ -1,198 +1,120 @@
-"""Object logging with automatic codec serialization."""
+"""Object logging with automatic codec serialization.
+
+Single-file, synchronous layer on top of the BlobLogWriter / BlobLogReader
+primitives in bloblog.py.  Adds codec metadata (stored as record 0) and
+automatic encode/decode.
+"""
 
 from __future__ import annotations
 
+import io
 import pickle
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Generator
 from pathlib import Path
+from time import time_ns
 
-from .bloblog import BlobLogReader, BlobLogWriter
+from .bloblog import BlobLogReader as _BlobLogReader
+from .bloblog import BlobLogWriter as _BlobLogWriter
 
 
 class ObLogWriter:
-    """Write-only object log directory with automatic encoding.
+    """Single-file synchronous object log writer.
 
-    Wraps BlobLogWriter to handle codec metadata and object serialization.
-    Each channel stores its codec as the first record.
-    
-    Use as an async context manager to ensure proper cleanup:
-    
-        async with ObLogWriter(Path("logs")) as writer:
-            write = writer.get_writer("channel", MyCodec())
-            write(my_object)
+    Wraps a BlobLogWriter to handle codec metadata and object serialization.
+    The codec is stored as the first record (timestamp 0).
+
+    Example:
+        with ObLogWriter(Path("channel.blog"), MyCodec()) as w:
+            w.write(my_object)
     """
 
-    def __init__(self, log_dir: Path, clear: bool = True):
-        """Initialize an ObLogWriter.
-        
-        Args:
-            log_dir: Directory to store log files.
-            clear: If True (default), remove existing .blog files on first write.
-        """
-        self._writer = BlobLogWriter(log_dir, clear=clear)
-        self._codecs: dict[str, Codec] = {}
+    def __init__(self, path: Path, codec: Codec) -> None:
+        self._writer = _BlobLogWriter(path)
+        self._codec = codec
+        # Write codec metadata as first record
+        self._writer.write(0, pickle.dumps(codec))
 
-    async def __aenter__(self) -> "ObLogWriter":
+    def __enter__(self) -> ObLogWriter:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        await self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
-    def get_writer(self, channel: str, codec: Codec) -> Callable[[object], None]:
-        """Get a write function for a channel with automatic encoding.
-        
-        The returned function captures wall-clock time when called.
-        See get_writer_with_time() for explicit timestamp control.
-        """
-        if channel in self._codecs:
-            raise ValueError(f"Channel '{channel}' already has a writer")
+    def write(self, item: object) -> None:
+        """Encode and write *item* with current wall-clock timestamp."""
+        self._writer.write(time_ns(), self._codec.encode(item))
 
-        self._codecs[channel] = codec
-        raw_writer = self._writer.get_writer(channel)
+    def write_with_time(self, timestamp_ns: int, item: object) -> None:
+        """Encode and write *item* with an explicit timestamp."""
+        self._writer.write(timestamp_ns, self._codec.encode(item))
 
-        # Write codec metadata as first record
-        codec_bytes = pickle.dumps(codec)
-        raw_writer(codec_bytes)
-
-        def write(item: object) -> None:
-            data = codec.encode(item)
-            raw_writer(data)
-
-        return write
-
-    def get_writer_with_time(self, channel: str, codec: Codec) -> Callable[[int, object], None]:
-        """Get a write function that accepts an explicit timestamp.
-        
-        Like get_writer(), but the returned function takes (timestamp_ns, item)
-        instead of just (item). Use this to preserve timestamps from message
-        publish times.
-        
-        Args:
-            channel: Channel name.
-            codec: Codec for encoding objects.
-            
-        Returns:
-            A callable that takes (timestamp_ns: int, item: object).
-        """
-        if channel in self._codecs:
-            raise ValueError(f"Channel '{channel}' already has a writer")
-
-        self._codecs[channel] = codec
-        raw_writer = self._writer.get_writer_with_time(channel)
-
-        # Write codec metadata as first record (use timestamp 0 for metadata)
-        codec_bytes = pickle.dumps(codec)
-        raw_writer(0, codec_bytes)
-
-        def write(timestamp_ns: int, item: object) -> None:
-            data = codec.encode(item)
-            raw_writer(timestamp_ns, data)
-
-        return write
-
-    async def close(self) -> None:
-        """Close the underlying BlobLogWriter."""
-        await self._writer.close()
+    def close(self) -> None:
+        self._writer.close()
 
 
 class ObLogReader:
-    """Read-only object log directory with automatic decoding.
+    """Single-file synchronous object log reader.
 
-    Wraps BlobLogReader to handle codec metadata and object deserialization.
-    The codec is auto-detected from the first record of each channel.
-    No explicit cleanup needed - resources are cleaned via finalizers.
-    
+    Reads the codec from record 0, then yields (timestamp_ns, decoded_object)
+    tuples for the remaining records.
+
     Example:
-        reader = ObLogReader(Path("logs"))
-        async for timestamp, obj in reader.read_channel("camera"):
-            process(obj)
+        with ObLogReader(Path("channel.blog")) as r:
+            for ts, obj in r:
+                process(obj)
     """
 
-    def __init__(self, log_dir: Path):
-        """Initialize an ObLogReader.
-        
-        Args:
-            log_dir: Directory containing log files.
-        """
-        self._reader = BlobLogReader(log_dir)
-        self.log_dir = log_dir
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._reader = _BlobLogReader(path)
+        self._codec: Codec | None = None
 
-    async def read_channel(self, channel: str) -> AsyncGenerator[tuple[int, object], None]:
-        """Read a channel with automatic decoding.
+    def __enter__(self) -> ObLogReader:
+        return self
 
-        The codec is auto-detected from the first record.
-        """
-        # Read first record to get codec
-        first = True
-        codec = None
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __iter__(self) -> Generator[tuple[int, object], None, None]:
+        """Iterate records, yielding (timestamp_ns, decoded_object)."""
+        codec = self.codec()
         record_num = 0
-
-        async for timestamp, data in self._reader.read_channel(channel):
+        first = True
+        for timestamp, data in self._reader:
             if first:
-                codec = safe_unpickle_codec(bytes(data))
                 first = False
-                continue
-
-            assert codec is not None
+                continue  # skip codec record
             record_num += 1
             try:
-                item = codec.decode(data)
+                yield timestamp, codec.decode(data)
             except Exception as e:
                 raise ValueError(
-                    f"Failed to decode record {record_num} in channel '{channel}' "
+                    f"Failed to decode record {record_num} in {self._path} "
                     f"using {type(codec).__name__}: {e}"
                 ) from e
-            yield timestamp, item
 
-    async def read_codec(self, channel: str) -> Codec:
-        """Read just the codec for a channel without reading data records.
+    def codec(self) -> Codec:
+        """Return the codec stored in record 0 (cached after first call)."""
+        if self._codec is None:
+            for _ts, data in self._reader:
+                self._codec = safe_unpickle_codec(bytes(data))
+                break
+            else:
+                raise ValueError(f"Log file is empty: {self._path}")
+        return self._codec
 
-        This reads only the first record (which contains the pickled codec)
-        and returns it. Useful for inspecting channel metadata.
-
-        Args:
-            channel: Channel name to read codec from.
-
-        Returns:
-            The Codec instance stored in the channel.
-
-        Raises:
-            FileNotFoundError: If channel log file doesn't exist.
-            ValueError: If log file is empty or malformed.
-
-        Example:
-            >>> reader = ObLogReader(Path("logs"))
-            >>> codec = await reader.read_codec("camera")
-            >>> print(f"Camera uses codec: {type(codec).__name__}")
-        """
-        async for _timestamp, data in self._reader.read_channel(channel):
-            # First record is always the codec
-            return safe_unpickle_codec(bytes(data))
-        raise ValueError(f"Channel '{channel}' log file is empty")
-
-    async def first_timestamp(self, channel: str) -> int | None:
-        """Get the timestamp of the first data record in a channel.
-        
-        Skips the codec record and returns the timestamp of the first actual
-        data record. Returns None if the channel has no data records.
-        
-        Args:
-            channel: Channel name to read from.
-            
-        Returns:
-            Timestamp in nanoseconds, or None if no data records.
-        """
+    def first_timestamp(self) -> int | None:
+        """Timestamp of the first data record, or None if empty."""
         first = True
-        async for timestamp, _data in self._reader.read_channel(channel):
+        for timestamp, _data in self._reader:
             if first:
-                first = False  # Skip codec record
+                first = False
                 continue
             return timestamp
         return None
 
-    def channels(self) -> list[str]:
-        """List all available channels in this log directory."""
-        return self._reader.channels()
+    def close(self) -> None:
+        self._reader.close()
 
 
 class Codec[T]:
@@ -242,7 +164,6 @@ class _RestrictedUnpickler(pickle.Unpickler):
 
 def safe_unpickle_codec(data: bytes) -> Codec:
     """Safely unpickle a codec instance, only allowing registered types."""
-    import io
 
     return _RestrictedUnpickler(io.BytesIO(data)).load()
 

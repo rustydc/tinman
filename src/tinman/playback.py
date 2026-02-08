@@ -26,10 +26,9 @@ Example:
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 from .oblog import Codec, ObLogReader
 from .pubsub import Out
@@ -40,22 +39,19 @@ from .timer import FastForwardTimer, ScaledTimer
 def _make_playback_node(
     channel_name: str,
     codec: Codec,
-    reader_factory: Callable[[], AsyncGenerator[tuple[int, Any], None]],
+    log_path: Path,
     start_ts: int | None,
     end_ts: int | None,
 ) -> NodeSpec:
     """Create a playback producer node for a channel.
 
-    The node reads from the log file, waits until the message's timestamp
-    using timer.sleep_until(), then publishes. This works with both
-    ScaledTimer (real-time/scaled playback) and FastForwardTimer (fast-forward).
+    The node iterates a sync ObLogReader, calling sleep_until() between
+    records to integrate with the timer's heap-based scheduling.
 
     Args:
         channel_name: Name of the channel to produce.
         codec: Codec for the channel (used for graph metadata).
-        reader_factory: Callable that creates a fresh async generator
-            yielding (timestamp, item) from ObLogReader. Called each time
-            the node runs to allow re-running playback.
+        log_path: Path to the .blog file for this channel.
         start_ts: Skip records before this timestamp (nanoseconds).
         end_ts: Stop after this timestamp (nanoseconds).
 
@@ -68,24 +64,19 @@ def _make_playback_node(
         out: Annotated[Out, channel_name, codec],
     ) -> None:
         """Replay recorded messages with proper timing."""
-        # Create fresh reader each time the node runs
-        reader = reader_factory()
-        async for timestamp, item in reader:
-            # Check end boundary
-            if end_ts is not None and timestamp > end_ts:
-                break
+        reader = ObLogReader(log_path)
+        try:
+            for timestamp, item in reader:
+                if end_ts is not None and timestamp > end_ts:
+                    break
+                if start_ts is not None and timestamp < start_ts:
+                    continue
 
-            # Skip records before start boundary
-            if start_ts is not None and timestamp < start_ts:
-                continue
+                await timer_module.sleep_until(timestamp)
+                await out.publish(item, timestamp_ns=timestamp)
+        finally:
+            reader.close()
 
-            # Wait until the message's timestamp
-            await timer_module.sleep_until(timestamp)
-
-            # Publish the message with its original recorded timestamp
-            await out.publish(item, timestamp_ns=timestamp)
-
-    # Create NodeSpec with the output channel
     return NodeSpec(
         node_fn=playback_producer,
         inputs={},
@@ -97,7 +88,7 @@ def _make_playback_node(
     )
 
 
-async def create_playback_graph(
+def create_playback_graph(
     graph: Graph,
     playback_dir: Path,
     speed: float = float("inf"),
@@ -129,13 +120,13 @@ async def create_playback_graph(
                     timestamp in the log. None means play to the end.
 
     Returns:
-        The configured graph (same instance, mutated in place).
+        A new Graph configured for playback.
 
     Raises:
         FileNotFoundError: If a required log file doesn't exist.
 
     Example:
-        >>> graph = await create_playback_graph(
+        >>> graph = create_playback_graph(
         ...     Graph.of(consumer),
         ...     Path("logs"),
         ...     speed=float('inf'),
@@ -143,7 +134,7 @@ async def create_playback_graph(
         >>> await graph.run()
 
         >>> # Play only 10s to 30s interval
-        >>> graph = await create_playback_graph(
+        >>> graph = create_playback_graph(
         ...     Graph.of(consumer),
         ...     Path("logs"),
         ...     start_offset=10.0,
@@ -168,19 +159,15 @@ async def create_playback_graph(
 
     if missing_channels:
         # Read codecs and first timestamps for all missing channels
-        oblog = ObLogReader(playback_dir)
-
         for channel in missing_channels:
-            try:
-                codec = await oblog.read_codec(channel)
-                # Get first timestamp for this channel
-                ts = await oblog.first_timestamp(channel)
-                if ts is not None and (first_timestamp is None or ts < first_timestamp):
-                    first_timestamp = ts
-            except FileNotFoundError:
-                raise FileNotFoundError(
-                    f"No log file for channel '{channel}' in {playback_dir}"
-                ) from None
+            path = playback_dir / f"{channel}.blog"
+            if not path.exists():
+                raise FileNotFoundError(f"No log file for channel '{channel}' in {playback_dir}")
+            reader = ObLogReader(path)
+            ts = reader.first_timestamp()
+            if ts is not None and (first_timestamp is None or ts < first_timestamp):
+                first_timestamp = ts
+            reader.close()
 
         # Calculate absolute start/end timestamps from offsets
         start_ts: int | None = None
@@ -193,14 +180,11 @@ async def create_playback_graph(
 
         # Create playback producer nodes for each missing channel
         for channel in missing_channels:
-            codec = await oblog.read_codec(channel)
-
-            # Create a factory that produces fresh readers for re-runnable playback
-            def make_reader_factory(ch: str) -> Callable[[], AsyncGenerator[tuple[int, Any], None]]:
-                return lambda: oblog.read_channel(ch)
-
-            reader_factory = make_reader_factory(channel)
-            node = _make_playback_node(channel, codec, reader_factory, start_ts, end_ts)
+            path = playback_dir / f"{channel}.blog"
+            reader = ObLogReader(path)
+            codec = reader.codec()
+            reader.close()
+            node = _make_playback_node(channel, codec, path, start_ts, end_ts)
             playback_nodes.append(node)
 
     # Create new graph with playback nodes prepended
@@ -264,18 +248,12 @@ def with_playback(
     """
 
     def transform(g: Graph) -> Graph:
-        # Run async playback graph creation synchronously
-        # This is safe because we're not yet in an event loop
-        configured = asyncio.run(
-            create_playback_graph(
-                g,
-                playback_dir,
-                speed=speed,
-                start_offset=start_offset,
-                end_offset=end_offset,
-            )
+        return create_playback_graph(
+            g,
+            playback_dir,
+            speed=speed,
+            start_offset=start_offset,
+            end_offset=end_offset,
         )
-
-        return configured
 
     return transform

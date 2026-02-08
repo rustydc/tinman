@@ -22,8 +22,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated
 
-from tinman import In, Out
-from tinman import timer as timer_module
+from tinman import In, Out, timer
 from tinman.codecs import Image, ImageCodec
 
 # =============================================================================
@@ -98,13 +97,13 @@ class WebcamSensor:
 
         try:
             seq = 0
-            start_time = timer_module.time_ns()
+            start_time = timer.time_ns()
             end_time = start_time + int(self.duration * 1_000_000_000) if self.duration else None
 
             print(f"📷 Webcam started (device={self.device_id}, fps={self.fps})")
 
             # Use periodic timer for consistent frame rate
-            async for tick_time in timer_module.periodic(1.0 / self.fps):
+            async for tick_time in timer.periodic(1.0 / self.fps):
                 # Check duration limit
                 if end_time and tick_time >= end_time:
                     break

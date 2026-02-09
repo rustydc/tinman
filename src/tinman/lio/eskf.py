@@ -298,8 +298,8 @@ class ESKF:
         if n_points == 0:
             return 0
 
-        # Measurement noise (diagonal, same for all points)
-        R_noise = self.measurement_noise.lidar_R() * np.eye(n_points)
+        # Measurement noise variance (scalar, same for all points)
+        r_var = self.measurement_noise.lidar_R()
 
         # Iterated EKF: re-linearize around updated state
         for iteration in range(max_iterations):
@@ -335,48 +335,68 @@ class ESKF:
             H[:, LioState.ROT_IDX : LioState.ROT_IDX + 3] = rot_jacobian
 
             # Kalman update
-            self._kalman_update(residuals, H, R_noise)
+            self._kalman_update(residuals, H, r_var)
 
         return n_points
 
-    def _kalman_update(self, z: NDArray, H: NDArray, R: NDArray) -> None:
+    def _kalman_update(
+        self, z: NDArray, H: NDArray, R: NDArray | float
+    ) -> None:
         """Perform Kalman update step using NumPy.
 
-        Uses Joseph form for numerical stability.
+        When R is a scalar, it is treated as isotropic noise (R = σ²I) and
+        the Woodbury identity is used to work in state-space (n×n) instead
+        of measurement-space (m×m).  This turns an O(m³) solve into O(n³)
+        which is dramatically faster when m >> n (e.g. 300 LiDAR points vs
+        24-dim state).
+
+        When R is a matrix, falls back to the standard formulation.
 
         Args:
             z: Innovation vector [m]
             H: Measurement Jacobian [m, n]
-            R: Measurement noise covariance [m, m]
+            R: Measurement noise — scalar σ² for isotropic, or [m, m] matrix
         """
         P = self.cov.P
         n = P.shape[0]
         m = H.shape[0]
 
-        # Kalman gain: K = P @ H.T @ (H @ P @ H.T + R)^-1
-        PHt = P @ H.T
-        S = H @ PHt + R
+        if np.isscalar(R):
+            # Fast path: R = σ²I — Woodbury identity gives K via n×n solve
+            # instead of m×m (e.g. 24×24 instead of 300×300).
+            #
+            # K = P Hᵀ (H P Hᵀ + σ²I)⁻¹   ... standard: m×m solve
+            #   = (σ²I + P HᵀH)⁻¹ P Hᵀ    ... Woodbury: n×n solve
+            sigma2 = float(R)
+            PHt = P @ H.T                          # [n, m]
+            A = sigma2 * np.eye(n) + PHt @ H       # [n, n]
+            K = np.linalg.solve(A, PHt)             # [n, m]
 
-        # For scalar measurement (m=1), S is 1x1 - use scalar division (much faster)
-        if m == 1:
-            S_inv = 1.0 / S[0, 0]
-            K = PHt * S_inv
+            dx = K @ z
+            self._apply_error_state(dx)
+
+            # Joseph form for numerical stability (keeps P positive-definite)
+            # K R Kᵀ = σ² K Kᵀ  (no m×m R matrix needed)
+            I_KH = np.eye(n) - K @ H               # [n, n]
+            self.cov.P = I_KH @ P @ I_KH.T + sigma2 * (K @ K.T)
+            self.cov.P = 0.5 * (self.cov.P + self.cov.P.T)
         else:
-            # Use solve instead of explicit inverse for better numerical stability
-            # K = PHt @ S^-1  =>  K.T = S^-T @ PHt.T  =>  solve(S.T, PHt.T).T
-            K = np.linalg.solve(S.T, PHt.T).T
+            # General case: R is a full matrix
+            PHt = P @ H.T       # [n, m]
+            S = H @ PHt + R     # [m, m]
 
-        # State update (error state)
-        dx = K @ z
-        self._apply_error_state(dx)
+            if m == 1:
+                K = PHt * (1.0 / S[0, 0])
+            else:
+                K = np.linalg.solve(S.T, PHt.T).T
 
-        # Covariance update (Joseph form for stability)
-        # P = (I - K @ H) @ P @ (I - K @ H).T + K @ R @ K.T
-        I_KH = np.eye(n) - K @ H
-        self.cov.P = I_KH @ P @ I_KH.T + K @ R @ K.T
+            dx = K @ z
+            self._apply_error_state(dx)
 
-        # Force symmetry
-        self.cov.P = 0.5 * (self.cov.P + self.cov.P.T)
+            # Joseph form
+            I_KH = np.eye(n) - K @ H
+            self.cov.P = I_KH @ P @ I_KH.T + K @ R @ K.T
+            self.cov.P = 0.5 * (self.cov.P + self.cov.P.T)
 
     def _apply_error_state(self, dx: NDArray[np.float64]) -> None:
         """Apply error state correction to nominal state.

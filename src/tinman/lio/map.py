@@ -204,51 +204,12 @@ class LioMap:
         if n_points == 0:
             return empty_result
 
-        # Compute query view directions if origin provided
-        query_view_dirs: NDArray[np.float32] | None = None
-        if origin is not None:
-            view_vecs = points_world - origin
-            view_norms = np.linalg.norm(view_vecs, axis=1, keepdims=True)
-            view_norms = np.maximum(view_norms, 1e-6)
-            query_view_dirs = (view_vecs / view_norms).astype(np.float32)
-
-        # Batch k-NN query (C++ accelerated) - request more neighbors for filtering
-        k_query = self.k_neighbors * 2 if self._has_view_dirs else self.k_neighbors
-
+        # Batch k-NN query (C++ accelerated)
         with self._lock:
             dists, knn_indices = self.tree.k_nearest_neighbors(
-                points_world.astype(np.float32), k_query
+                points_world.astype(np.float32), self.k_neighbors
             )
-            # Get sliced views of the actual data
             map_points = self._points[: self._num_points]
-            map_view_dirs = self._view_dirs[: self._num_points] if self._has_view_dirs else None
-
-        # Filter neighbors by view direction compatibility if we have view dirs
-        if map_view_dirs is not None and query_view_dirs is not None:
-            # Vectorized view direction filtering
-            # Get view directions for all neighbors: [N, k_query, 3]
-            neighbor_views = map_view_dirs[knn_indices]
-
-            # Dot product of each query's view dir with its neighbors' view dirs
-            # query_view_dirs: [N, 3] -> [N, 1, 3]
-            # neighbor_views: [N, k_query, 3]
-            # Result: [N, k_query]
-            dots = np.einsum("ni,nki->nk", query_view_dirs, neighbor_views)
-
-            # Mask incompatible neighbors (dot <= 0)
-            incompatible = dots <= 0
-
-            # Set incompatible neighbors to large distance so they sort to end
-            dists_masked = dists.copy()
-            dists_masked[incompatible] = np.inf
-
-            # Sort each row by masked distance to get compatible neighbors first
-            sort_indices = np.argsort(dists_masked, axis=1)
-
-            # Gather sorted indices and distances
-            row_indices = np.arange(n_points)[:, None]
-            knn_indices = knn_indices[row_indices, sort_indices][:, : self.k_neighbors]
-            dists = dists_masked[row_indices, sort_indices][:, : self.k_neighbors]
 
         # Filter by max distance (using furthest neighbor)
         valid_dist_mask = dists[:, -1] < self.max_dist

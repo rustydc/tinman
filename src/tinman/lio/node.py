@@ -15,7 +15,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tinman import In, Out
-from tinman.oblog import Codec
+from tinman.codecs import (
+    DataclassCodec,
+    FloatCodec,
+    IntCodec,
+    NumpyArrayCodec,
+    OptionalCodec,
+)
 
 from .eskf import ESKF
 from .map import LioMap
@@ -62,148 +68,54 @@ class MapPoints:
     points: NDArray[np.float32]  # [N, 3] in world frame
 
 
-class PoseCodec(Codec[Pose]):
+_quality_schema = {
+    "correspondence_ratio": FloatCodec(),
+    "mean_residual": FloatCodec(),
+    "num_correspondences": IntCodec(),
+    "position_std": FloatCodec(),
+    "orientation_std": FloatCodec(),
+}
+
+
+def PoseCodec():
     """Codec for Pose dataclass."""
-
-    def encode(self, item: Pose) -> bytes:
-        import struct
-
-        # Pack: timestamp(Q) + position(3d) + orientation(4d) + velocity(3d) + quality(5d)
-        q = item.quality
-        if q is not None:
-            quality_data = (
-                q.correspondence_ratio,
-                q.mean_residual,
-                float(q.num_correspondences),
-                q.position_std,
-                q.orientation_std,
-            )
-        else:
-            quality_data = (0.0, 0.0, 0.0, 0.0, 0.0)
-
-        return struct.pack(
-            "<Q3d4d3d5d",
-            item.timestamp_ns,
-            *item.position,
-            *item.orientation,
-            *item.velocity,
-            *quality_data,
-        )
-
-    def decode(self, data: bytes) -> Pose:
-        import struct
-
-        values = struct.unpack("<Q3d4d3d5d", bytes(data))
-        quality = PoseQuality(
-            correspondence_ratio=values[11],
-            mean_residual=values[12],
-            num_correspondences=int(values[13]),
-            position_std=values[14],
-            orientation_std=values[15],
-        )
-        return Pose(
-            timestamp_ns=values[0],
-            position=np.array(values[1:4]),
-            orientation=np.array(values[4:8]),
-            velocity=np.array(values[8:11]),
-            quality=quality,
-        )
+    return DataclassCodec(
+        Pose,
+        {
+            "timestamp_ns": IntCodec(),
+            "position": NumpyArrayCodec(),
+            "orientation": NumpyArrayCodec(),
+            "velocity": NumpyArrayCodec(),
+            "quality": OptionalCodec(DataclassCodec(PoseQuality, _quality_schema)),
+        },
+        allow_missing=True,
+    )
 
 
-class WorldPointsCodec(Codec[WorldPoints]):
-    """Codec for WorldPoints dataclass.
-
-    Format:
-        - timestamp_ns: uint64
-        - n_points: uint32
-        - has_intensities: uint8 (0 or 1)
-        - has_residuals: uint8 (0 or 1)
-        - origin: 3 x float32
-        - points: N x 3 x float32
-        - intensities (if has_intensities): N x uint8
-        - residuals (if has_residuals): N x float32
-    """
-
-    def encode(self, item: WorldPoints) -> bytes:
-        import struct
-
-        has_intensities = item.intensities is not None
-        has_residuals = item.residuals is not None
-
-        header = struct.pack(
-            "<QIBB",
-            item.timestamp_ns,
-            len(item.points),
-            int(has_intensities),
-            int(has_residuals),
-        )
-
-        # Origin (3 floats) + points
-        data = header + item.origin.astype(np.float32).tobytes()
-        data += item.points.astype(np.float32).tobytes()
-
-        if has_intensities and item.intensities is not None:
-            data += item.intensities.astype(np.uint8).tobytes()
-        if has_residuals and item.residuals is not None:
-            data += item.residuals.astype(np.float32).tobytes()
-
-        return data
-
-    def decode(self, data: bytes) -> WorldPoints:
-        import struct
-
-        data_bytes = bytes(data)
-        timestamp_ns, n_points, has_intensities, has_residuals = struct.unpack(
-            "<QIBB", data_bytes[:14]
-        )
-
-        offset = 14
-
-        # Read origin (3 floats)
-        origin = np.frombuffer(data_bytes[offset : offset + 12], dtype=np.float32).copy()
-        offset += 12
-
-        # Read points
-        points_size = n_points * 3 * 4  # 3 floats per point
-        points = np.frombuffer(data_bytes[offset : offset + points_size], dtype=np.float32).reshape(
-            -1, 3
-        )
-        offset += points_size
-
-        intensities = None
-        if has_intensities:
-            intensities = np.frombuffer(data_bytes[offset : offset + n_points], dtype=np.uint8)
-            offset += n_points
-
-        residuals = None
-        if has_residuals:
-            residuals = np.frombuffer(data_bytes[offset : offset + n_points * 4], dtype=np.float32)
-
-        return WorldPoints(
-            timestamp_ns=timestamp_ns,
-            points=points,
-            origin=origin,
-            intensities=intensities,
-            residuals=residuals,
-        )
+def WorldPointsCodec():
+    """Codec for WorldPoints dataclass."""
+    return DataclassCodec(
+        WorldPoints,
+        {
+            "timestamp_ns": IntCodec(),
+            "points": NumpyArrayCodec(),
+            "origin": NumpyArrayCodec(),
+            "intensities": OptionalCodec(NumpyArrayCodec()),
+            "residuals": OptionalCodec(NumpyArrayCodec()),
+        },
+        allow_missing=True,
+    )
 
 
-class MapPointsCodec(Codec[MapPoints]):
+def MapPointsCodec():
     """Codec for MapPoints dataclass."""
-
-    def encode(self, item: MapPoints) -> bytes:
-        import struct
-
-        header = struct.pack("<QI", item.timestamp_ns, len(item.points))
-        return header + item.points.astype(np.float32).tobytes()
-
-    def decode(self, data: bytes) -> MapPoints:
-        import struct
-
-        data_bytes = bytes(data)
-        timestamp_ns, n_points = struct.unpack("<QI", data_bytes[:12])
-        points = np.frombuffer(data_bytes[12:], dtype=np.float32).reshape(-1, 3)
-        return MapPoints(timestamp_ns=timestamp_ns, points=points)
+    return DataclassCodec(
+        MapPoints,
+        {
+            "timestamp_ns": IntCodec(),
+            "points": NumpyArrayCodec(),
+        },
+    )
 
 
 @dataclass

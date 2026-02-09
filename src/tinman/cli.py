@@ -361,6 +361,7 @@ def playback(
     stats: bool = False,
     timeline: Path | None = None,
     graph: Path | None = None,
+    profile: Path | None = None,
 ) -> None:
     """Play back recorded logs through nodes.
 
@@ -398,6 +399,9 @@ def playback(
         Save a timeline SVG visualization to this path. Implies --stats.
     graph
         Output a Graphviz DOT file of the node graph.
+    profile
+        Save a cProfile profile to this path (e.g. output.prof).
+        View with snakeviz or py-spy.
 
     Examples
     --------
@@ -410,6 +414,7 @@ def playback(
     $ tinman playback myapp:consumer --stats
     $ tinman playback myapp:consumer --timeline timeline.svg
     $ tinman playback myapp:consumer --graph graph.dot
+    $ tinman playback myapp:consumer --profile output.prof
     """
     # Determine playback directory
     if from_ is None:
@@ -487,7 +492,17 @@ def playback(
         graph.write_text(graph_to_dot(g))
 
     # Run
-    asyncio.run(g.run())
+    if profile is not None:
+        import cProfile
+
+        prof = cProfile.Profile()
+        prof.enable()
+        asyncio.run(g.run())
+        prof.disable()
+        prof.dump_stats(str(profile))
+        print(f"Profile saved to {profile}")
+    else:
+        asyncio.run(g.run())
 
 
 @app.command

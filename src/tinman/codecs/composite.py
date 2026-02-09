@@ -482,6 +482,23 @@ class DataclassCodec[T](Codec[T]):
         self.dataclass_type = dataclass_type
         self.dict_codec = DictCodec(schema, allow_missing=allow_missing)
 
+    def __getstate__(self) -> dict:
+        """Serialize dataclass type as a string to avoid pickling the class."""
+        return {
+            "dataclass_type": f"{self.dataclass_type.__module__}.{self.dataclass_type.__qualname__}",
+            "dict_codec": self.dict_codec,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        """Resolve the dataclass type from its qualified name."""
+        import importlib
+
+        qualified = state["dataclass_type"]
+        module_name, _, attr_name = qualified.rpartition(".")
+        module = importlib.import_module(module_name)
+        self.dataclass_type = getattr(module, attr_name)
+        self.dict_codec = state["dict_codec"]
+
     def encode(self, item: T) -> bytes:
         """Encode dataclass instance to bytes.
         

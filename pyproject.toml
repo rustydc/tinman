@@ -27,6 +27,10 @@ opencv = [
     "opencv-python>=4.8",
     "pyglet>=2.1.11",
 ]
+audio = [
+    "numpy>=1.24",
+    "sounddevice>=0.4",
+]
 lidar = [
     "numpy>=1.24",
     "matplotlib>=3.7",

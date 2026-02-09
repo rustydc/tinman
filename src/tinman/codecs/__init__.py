@@ -49,6 +49,12 @@ try:
 except ImportError:
     pass
 
+# Optional: Audio codec (requires numpy)
+try:
+    from .audio import AudioChunk, AudioChunkCodec
+except ImportError:
+    pass
+
 # Optional: MsgPack codec (requires msgpack)
 try:
     from .msgpack import MsgPackCodec, MsgPackDataclassCodec
@@ -69,6 +75,9 @@ __all__ = [
     # Image codec for video/camera data
     "Image",
     "ImageCodec",
+    # Audio codec for PCM audio data
+    "AudioChunk",
+    "AudioChunkCodec",
     # GeoPandas codec (optional)
     "GeoDataFrameCodec",
     # Protocol Buffer codec

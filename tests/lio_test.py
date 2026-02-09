@@ -526,7 +526,7 @@ class TestPoseUpdate:
         lio_map.initialize(points_world)
 
         # Find correspondences using ESKF's current (wrong) pose
-        R = eskf._rotation_matrix()
+        R = eskf.rotation_matrix
         points_world_wrong = (points_body @ R.T) + eskf.state.position
 
         normals, distances, indices = lio_map.find_correspondences_batch(points_world_wrong)
@@ -582,7 +582,7 @@ class TestPoseUpdate:
         lio_map.initialize(points_world)
 
         # Find correspondences with wrong pose
-        R = eskf._rotation_matrix()
+        R = eskf.rotation_matrix
         points_world_wrong = (points_body @ R.T) + eskf.state.position
 
         normals, distances, indices = lio_map.find_correspondences_batch(points_world_wrong)
@@ -644,7 +644,7 @@ class TestPoseUpdate:
 
         # Do multiple iterations
         for _ in range(3):
-            R = eskf._rotation_matrix()
+            R = eskf.rotation_matrix
             points_world_current = (points_body @ R.T) + eskf.state.position
 
             normals, distances, indices = lio_map.find_correspondences_batch(points_world_current)
@@ -706,7 +706,7 @@ class TestPoseUpdate:
 
         # Run many updates - pose should stay near zero
         for _ in range(10):
-            R = eskf._rotation_matrix()
+            R = eskf.rotation_matrix
             points_world_current = (points_body @ R.T) + eskf.state.position
 
             normals, distances, indices = lio_map.find_correspondences_batch(points_world_current)
@@ -755,7 +755,7 @@ class TestPoseUpdate:
         lio_map.initialize(points_world)
 
         # Compute initial residuals
-        R = eskf._rotation_matrix()
+        R = eskf.rotation_matrix
         points_world_wrong = (points_body @ R.T) + eskf.state.position
         normals, distances, indices = lio_map.find_correspondences_batch(points_world_wrong)
 
@@ -769,7 +769,7 @@ class TestPoseUpdate:
             eskf.update_lidar_batch(points_body[indices], normals, distances)
 
             # Compute final residuals
-            R = eskf._rotation_matrix()
+            R = eskf.rotation_matrix
             points_world_after = (points_body @ R.T) + eskf.state.position
             final_residuals = np.abs(
                 np.sum(normals * points_world_after[indices], axis=1) + distances

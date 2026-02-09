@@ -11,7 +11,6 @@ from numpy.typing import NDArray
 
 from .math import (
     quat_multiply_np,
-    quat_rotate_np,
     skew_symmetric_np,
     so3_exp_np,
 )
@@ -53,6 +52,31 @@ class ESKF:
         self.mean_accel = np.zeros(3)
         self.mean_gyro = np.zeros(3)
 
+        # Pre-allocated matrices for hot-path (avoid per-call allocation)
+        n = LioState.ERROR_DIM
+        self._F = np.eye(n, dtype=np.float64)
+        self._Q = np.zeros((n, n), dtype=np.float64)
+        self._I_n = np.eye(n, dtype=np.float64)
+
+        # Pre-compute Q diagonal coefficients (noise² values, scaled by dt² each call)
+        pn = self.process_noise
+        self._Q_diag_coeffs = np.zeros(n, dtype=np.float64)
+        self._Q_diag_coeffs[LioState.VEL_IDX : LioState.VEL_IDX + 3] = pn.vel_noise**2
+        self._Q_diag_coeffs[LioState.OMG_IDX : LioState.OMG_IDX + 3] = pn.gyro_noise**2
+        self._Q_diag_coeffs[LioState.ACC_IDX : LioState.ACC_IDX + 3] = pn.accel_noise**2
+        self._Q_diag_coeffs[LioState.BG_IDX : LioState.BG_IDX + 3] = pn.gyro_bias_noise**2
+        self._Q_diag_coeffs[LioState.BA_IDX : LioState.BA_IDX + 3] = pn.accel_bias_noise**2
+
+        # Static IMU measurement Jacobian (never changes)
+        self._H_imu = np.zeros((6, n), dtype=np.float64)
+        self._H_imu[0:3, LioState.OMG_IDX : LioState.OMG_IDX + 3] = np.eye(3)
+        self._H_imu[0:3, LioState.BG_IDX : LioState.BG_IDX + 3] = np.eye(3)
+        self._H_imu[3:6, LioState.ACC_IDX : LioState.ACC_IDX + 3] = np.eye(3)
+        self._H_imu[3:6, LioState.BA_IDX : LioState.BA_IDX + 3] = np.eye(3)
+
+        # Cached rotation matrix (updated after every orientation change)
+        self._R_cache = np.eye(3, dtype=np.float64)
+
     def predict(self, dt: float, propagate_cov: bool = True) -> None:
         """Propagate state forward by dt seconds.
 
@@ -75,61 +99,52 @@ class ESKF:
         delta_q = so3_exp_np(s.angular_velocity * dt)
         s.orientation = quat_multiply_np(s.orientation, delta_q)
         s.orientation /= np.linalg.norm(s.orientation)  # Normalize
+        self._update_R_cache()
 
         # Velocity update: v += (R @ a + g) * dt
-        a_world = quat_rotate_np(s.orientation, s.acceleration)
+        a_world = self._R_cache @ s.acceleration
         s.velocity = s.velocity + (a_world + s.gravity) * dt
 
         if propagate_cov:
             self._propagate_covariance(dt)
 
     def _propagate_covariance(self, dt: float) -> None:
-        """Propagate error-state covariance using GPU.
+        """Propagate error-state covariance.
 
         P_new = F @ P @ F.T + Q
 
-        where F is the state transition Jacobian.
+        Uses pre-allocated F/Q matrices to avoid per-call allocation.
         """
         s = self.state
-        n = LioState.ERROR_DIM
+        F = self._F
+        R = self._R_cache
+        p, r, v = LioState.POS_IDX, LioState.ROT_IDX, LioState.VEL_IDX
+        o, a, g = LioState.OMG_IDX, LioState.ACC_IDX, LioState.GRAV_IDX
 
-        # Build state transition matrix F = I + df/dx * dt
-        # This is the linearized discrete-time transition
-        F = np.eye(n, dtype=np.float64)
+        # Update variable blocks in pre-allocated F (identity diagonal is permanent)
+        # dp/dv = I * dt  (diagonal entries only)
+        F[p, v] = F[p + 1, v + 1] = F[p + 2, v + 2] = dt
 
-        # dp/dv = I * dt
-        F[LioState.POS_IDX : LioState.POS_IDX + 3, LioState.VEL_IDX : LioState.VEL_IDX + 3] = (
-            np.eye(3) * dt
-        )
+        # dq/domg = I * dt
+        F[r, o] = F[r + 1, o + 1] = F[r + 2, o + 2] = dt
 
-        # dq/domg = I * dt (rotation from angular velocity)
-        F[LioState.ROT_IDX : LioState.ROT_IDX + 3, LioState.OMG_IDX : LioState.OMG_IDX + 3] = (
-            np.eye(3) * dt
-        )
-
-        # dv/dq = -R @ [a]_× * dt
-        R = self._rotation_matrix()
-        a_skew = skew_symmetric_np(s.acceleration)
-        F[LioState.VEL_IDX : LioState.VEL_IDX + 3, LioState.ROT_IDX : LioState.ROT_IDX + 3] = (
-            -R @ a_skew * dt
-        )
+        # dv/dq = -R @ [a]× * dt  (full 3×3 block)
+        F[v : v + 3, r : r + 3] = -R @ skew_symmetric_np(s.acceleration) * dt
 
         # dv/da = R * dt
-        F[LioState.VEL_IDX : LioState.VEL_IDX + 3, LioState.ACC_IDX : LioState.ACC_IDX + 3] = R * dt
+        F[v : v + 3, a : a + 3] = R * dt
 
         # dv/dg = I * dt
-        F[LioState.VEL_IDX : LioState.VEL_IDX + 3, LioState.GRAV_IDX : LioState.GRAV_IDX + 3] = (
-            np.eye(3) * dt
-        )
+        F[v, g] = F[v + 1, g + 1] = F[v + 2, g + 2] = dt
 
-        # Convert to NumPy for computation
-        Q = self.process_noise.build_Q_matrix(dt, n)
+        # Update Q diagonal from pre-computed coefficients
+        np.fill_diagonal(self._Q, self._Q_diag_coeffs * (dt * dt))
 
         # P = F @ P @ F.T + Q
-        self.cov.P = F @ self.cov.P @ F.T + Q
+        self.cov.P = F @ self.cov.P @ F.T + self._Q
 
-    def _rotation_matrix(self) -> NDArray[np.float64]:
-        """Get current rotation matrix from quaternion."""
+    def _update_R_cache(self) -> None:
+        """Update cached rotation matrix from current quaternion (in-place)."""
         q = self.state.orientation
         x, y, z, w = q
 
@@ -137,14 +152,21 @@ class ESKF:
         xy, xz, yz = x * y, x * z, y * z
         wx, wy, wz = w * x, w * y, w * z
 
-        return np.array(
-            [
-                [1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)],
-                [2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)],
-                [2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)],
-            ],
-            dtype=np.float64,
-        )
+        R = self._R_cache
+        R[0, 0] = 1 - 2 * (yy + zz)
+        R[0, 1] = 2 * (xy - wz)
+        R[0, 2] = 2 * (xz + wy)
+        R[1, 0] = 2 * (xy + wz)
+        R[1, 1] = 1 - 2 * (xx + zz)
+        R[1, 2] = 2 * (yz - wx)
+        R[2, 0] = 2 * (xz - wy)
+        R[2, 1] = 2 * (yz + wx)
+        R[2, 2] = 1 - 2 * (xx + yy)
+
+    @property
+    def rotation_matrix(self) -> NDArray[np.float64]:
+        """Current rotation matrix (cached, read-only)."""
+        return self._R_cache
 
     def update_imu(self, gyro: NDArray, accel: NDArray) -> None:
         """IMU measurement update (output mode).
@@ -168,26 +190,11 @@ class ESKF:
         z_accel = accel - s.acceleration - s.accel_bias
         z = np.concatenate([z_gyro, z_accel])
 
-        # Measurement Jacobian H [6 x ERROR_DIM]
-        # h(x) = [omg + bg, acc + ba]
-        # dh/domg = I, dh/dbg = I, dh/dacc = I, dh/dba = I
-        n = LioState.ERROR_DIM
-        H = np.zeros((6, n), dtype=np.float64)
-
-        # dh_gyro / d_omg = I
-        H[0:3, LioState.OMG_IDX : LioState.OMG_IDX + 3] = np.eye(3)
-        # dh_gyro / d_bg = I
-        H[0:3, LioState.BG_IDX : LioState.BG_IDX + 3] = np.eye(3)
-        # dh_accel / d_acc = I
-        H[3:6, LioState.ACC_IDX : LioState.ACC_IDX + 3] = np.eye(3)
-        # dh_accel / d_ba = I
-        H[3:6, LioState.BA_IDX : LioState.BA_IDX + 3] = np.eye(3)
-
         # Measurement noise
         R = self.measurement_noise.imu_R()
 
-        # Kalman update
-        self._kalman_update(z, H, R)
+        # Kalman update (H_imu is static, pre-allocated in __init__)
+        self._kalman_update(z, self._H_imu, R)
 
     def _accumulate_imu_init(self, gyro: NDArray, accel: NDArray) -> None:
         """Accumulate IMU samples for initialization."""
@@ -260,6 +267,7 @@ class ESKF:
 
         # Set initial state
         self.state.orientation = q_init
+        self._update_R_cache()
         self.state.gravity = np.array([0, 0, -gravity_magnitude])
         self.state.gyro_bias = self.mean_gyro.copy()  # Initial gyro bias estimate
         self.state.acceleration = np.array([0, 0, gravity_magnitude])  # Counteract gravity
@@ -304,7 +312,7 @@ class ESKF:
         # Iterated EKF: re-linearize around updated state
         for iteration in range(max_iterations):
             # Transform points to world frame with CURRENT state
-            R = self._rotation_matrix()
+            R = self._R_cache
             points_world = (points_body @ R.T) + self.state.position
 
             # Compute residuals: z = -(n·p_world + d)
@@ -369,7 +377,7 @@ class ESKF:
             #   = (σ²I + P HᵀH)⁻¹ P Hᵀ    ... Woodbury: n×n solve
             sigma2 = float(R)
             PHt = P @ H.T                          # [n, m]
-            A = sigma2 * np.eye(n) + PHt @ H       # [n, n]
+            A = sigma2 * self._I_n + PHt @ H       # [n, n]
             K = np.linalg.solve(A, PHt)             # [n, m]
 
             dx = K @ z
@@ -377,7 +385,7 @@ class ESKF:
 
             # Joseph form for numerical stability (keeps P positive-definite)
             # K R Kᵀ = σ² K Kᵀ  (no m×m R matrix needed)
-            I_KH = np.eye(n) - K @ H               # [n, n]
+            I_KH = self._I_n - K @ H               # [n, n]
             self.cov.P = I_KH @ P @ I_KH.T + sigma2 * (K @ K.T)
             self.cov.P = 0.5 * (self.cov.P + self.cov.P.T)
         else:
@@ -394,7 +402,7 @@ class ESKF:
             self._apply_error_state(dx)
 
             # Joseph form
-            I_KH = np.eye(n) - K @ H
+            I_KH = self._I_n - K @ H
             self.cov.P = I_KH @ P @ I_KH.T + K @ R @ K.T
             self.cov.P = 0.5 * (self.cov.P + self.cov.P.T)
 
@@ -413,6 +421,7 @@ class ESKF:
         dq = so3_exp_np(dx[LioState.ROT_IDX : LioState.ROT_IDX + 3])
         s.orientation = quat_multiply_np(s.orientation, dq)
         s.orientation /= np.linalg.norm(s.orientation)
+        self._update_R_cache()
 
         # Velocity
         s.velocity += dx[LioState.VEL_IDX : LioState.VEL_IDX + 3]

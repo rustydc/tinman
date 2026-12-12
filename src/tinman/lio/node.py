@@ -14,7 +14,7 @@ from typing import Annotated
 import numpy as np
 from numpy.typing import NDArray
 
-from tinman import In, Out
+from tinman import In, Out, timer
 from tinman.codecs import (
     DataclassCodec,
     FloatCodec,
@@ -432,15 +432,12 @@ async def lio_node(
     Processes IMU and point cloud data for real-time pose estimation.
     """
     processor = LioProcessor()
-    last_map_publish = 0.0
-    map_publish_interval = 0.1  # 10 Hz
 
     async def process_imu():
         async for imu in imu_input:
             processor.process_imu(imu)
 
     async def process_pointclouds():
-        nonlocal last_map_publish
         async for cloud in pointcloud_input:
             pose, world_points = processor.process_pointcloud(cloud)
 
@@ -450,20 +447,24 @@ async def lio_node(
             if world_points is not None:
                 await world_points_output.publish(world_points)
 
-            # Publish map at lower rate
-            now = time.time()
-            if now - last_map_publish >= map_publish_interval:
-                map_points = processor.map.get_all_points()
-                if map_points is not None:
-                    await map_output.publish(
-                        MapPoints(timestamp_ns=cloud.timestamp_ns, points=map_points)
-                    )
-                    last_map_publish = now
+    async def publish_map():
+        async for tick in timer.periodic(0.1):  # 10 Hz
+            map_points = processor.map.get_all_points()
+            if map_points is not None:
+                await map_output.publish(MapPoints(timestamp_ns=tick, points=map_points))
 
-    # Run both processors concurrently
+    # Run all processors concurrently.
+    # When the data tasks finish (channels close), cancel the free-running map publisher.
     async with asyncio.TaskGroup() as tg:
-        tg.create_task(process_imu())
-        tg.create_task(process_pointclouds())
+        map_task = tg.create_task(publish_map())
+
+        async def run_data():
+            async with asyncio.TaskGroup() as data_tg:
+                data_tg.create_task(process_imu())
+                data_tg.create_task(process_pointclouds())
+            map_task.cancel()
+
+        tg.create_task(run_data())
 
 
 async def lio_debug_node(
@@ -472,7 +473,7 @@ async def lio_debug_node(
 ) -> None:
     """Debug node that prints LIO state without publishing."""
     processor = LioProcessor(publish_every_n=50)  # Print every 50 scans
-    start_time = time.time()
+    start_time = timer.time_ns() / 1e9
     pose_count = 0
     last_pos = np.zeros(3)
     last_time = start_time

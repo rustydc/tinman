@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import io
 import pickle
-from collections.abc import Generator
+from collections.abc import Buffer, Generator
 from pathlib import Path
 from time import time_ns
 
@@ -131,11 +131,11 @@ class Codec[T]:
             qualified_name = f"{cls.__module__}.{cls.__qualname__}"
             _CODEC_REGISTRY[qualified_name] = cls
 
-    def encode(self, item: T) -> bytes:
+    def encode(self, item: T) -> Buffer:
         """Encode an object to bytes."""
         raise NotImplementedError
 
-    def decode(self, data: bytes) -> T:
+    def decode(self, data: Buffer) -> T:
         """Decode bytes to an object."""
         raise NotImplementedError
 

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import struct
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -38,7 +37,6 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from .oblog import Codec
 from .pubsub import Out
 from .runtime import NodeSpec
 
@@ -167,99 +165,35 @@ class LogEntry:
         return result
 
 
-class LogEntryCodec(Codec[LogEntry]):
-    """Efficient codec for LogEntry serialization.
+def LogEntryCodec():
+    """Codec for structured log entries.
 
-    Binary format:
-        - timestamp_ns: int64 (8 bytes)
-        - level: int32 (4 bytes)
-        - lineno: int32 (4 bytes)
-        - name_len: uint32 (4 bytes)
-        - message_len: uint32 (4 bytes)
-        - pathname_len: uint32 (4 bytes, 0 = None)
-        - func_name_len: uint32 (4 bytes, 0 = None)
-        - exc_text_len: uint32 (4 bytes, 0 = None)
-        - node_name_len: uint32 (4 bytes, 0 = None)
-        - name: bytes
-        - message: bytes
-        - pathname: bytes (if present)
-        - func_name: bytes (if present)
-        - exc_text: bytes (if present)
-        - node_name: bytes (if present)
+    Serializes LogEntry dataclass using DataclassCodec with typed field codecs.
+    Optional string fields (pathname, func_name, exc_text, node_name) use
+    OptionalCodec(StringCodec()).
     """
+    from .codecs.composite import (
+        DataclassCodec,
+        IntCodec,
+        OptionalCodec,
+        StringCodec,
+    )
 
-    _HEADER = struct.Struct("<qiiIIIIII")  # 44 bytes header (added node_name_len)
-
-    def encode(self, item: LogEntry) -> bytes:
-        name_bytes = item.name.encode("utf-8")
-        message_bytes = item.message.encode("utf-8")
-        pathname_bytes = item.pathname.encode("utf-8") if item.pathname else b""
-        func_name_bytes = item.func_name.encode("utf-8") if item.func_name else b""
-        exc_text_bytes = item.exc_text.encode("utf-8") if item.exc_text else b""
-        node_name_bytes = item.node_name.encode("utf-8") if item.node_name else b""
-
-        header = self._HEADER.pack(
-            item.timestamp_ns,
-            item.level,
-            item.lineno,
-            len(name_bytes),
-            len(message_bytes),
-            len(pathname_bytes),
-            len(func_name_bytes),
-            len(exc_text_bytes),
-            len(node_name_bytes),
-        )
-
-        return (
-            header
-            + name_bytes
-            + message_bytes
-            + pathname_bytes
-            + func_name_bytes
-            + exc_text_bytes
-            + node_name_bytes
-        )
-
-    def decode(self, data: bytes | memoryview) -> LogEntry:
-        if isinstance(data, memoryview):
-            data = bytes(data)
-
-        (
-            timestamp_ns,
-            level,
-            lineno,
-            name_len,
-            message_len,
-            pathname_len,
-            func_name_len,
-            exc_text_len,
-            node_name_len,
-        ) = self._HEADER.unpack_from(data, 0)
-
-        offset = self._HEADER.size
-        name = data[offset : offset + name_len].decode("utf-8")
-        offset += name_len
-        message = data[offset : offset + message_len].decode("utf-8")
-        offset += message_len
-        pathname = data[offset : offset + pathname_len].decode("utf-8") if pathname_len else None
-        offset += pathname_len
-        func_name = data[offset : offset + func_name_len].decode("utf-8") if func_name_len else None
-        offset += func_name_len
-        exc_text = data[offset : offset + exc_text_len].decode("utf-8") if exc_text_len else None
-        offset += exc_text_len
-        node_name = data[offset : offset + node_name_len].decode("utf-8") if node_name_len else None
-
-        return LogEntry(
-            timestamp_ns=timestamp_ns,
-            level=level,
-            name=name,
-            message=message,
-            pathname=pathname,
-            lineno=lineno,
-            func_name=func_name,
-            exc_text=exc_text,
-            node_name=node_name,
-        )
+    return DataclassCodec(
+        LogEntry,
+        {
+            "timestamp_ns": IntCodec(),
+            "level": IntCodec(),
+            "name": StringCodec(),
+            "message": StringCodec(),
+            "pathname": OptionalCodec(StringCodec()),
+            "lineno": IntCodec(),
+            "func_name": OptionalCodec(StringCodec()),
+            "exc_text": OptionalCodec(StringCodec()),
+            "node_name": OptionalCodec(StringCodec()),
+        },
+        allow_missing=True,
+    )
 
 
 class LogHandler(logging.Handler):

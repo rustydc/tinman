@@ -122,7 +122,11 @@ class AudioSensor:
 async def audio_playback(
     input: Annotated[In[AudioChunk], "audio"],
 ) -> None:
-    """Play back audio through speakers using sounddevice."""
+    """Play back audio through speakers using sounddevice.
+
+    Uses low-latency output and drops chunks that arrived while the stream
+    was being initialized to stay in sync with video.
+    """
     try:
         import sounddevice as sd
     except ImportError:
@@ -131,6 +135,7 @@ async def audio_playback(
         )
 
     print("🔊 Audio playback started")
+    loop = asyncio.get_running_loop()
     stream = None
     chunk_count = 0
 
@@ -140,16 +145,22 @@ async def audio_playback(
                 samplerate=chunk.sample_rate,
                 channels=chunk.channels,
                 dtype=chunk.data.dtype.name,
+                latency="low",
             )
             stream.start()
             print(f"🔊 Playing: {chunk.sample_rate}Hz, {chunk.channels}ch, {chunk.data.dtype}")
+
+            # Drop chunks that queued up during stream init to avoid
+            # falling behind video.  Keep only this (latest) chunk.
+            continue
 
         # Reshape mono back to (N, 1) for sounddevice
         data = chunk.data
         if chunk.channels == 1 and data.ndim == 1:
             data = data[:, np.newaxis]
 
-        stream.write(data)
+        # Offload to thread — stream.write() blocks until PortAudio has buffer space
+        await loop.run_in_executor(None, stream.write, data)
         chunk_count += 1
 
     if stream is not None:

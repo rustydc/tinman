@@ -36,7 +36,7 @@ from examples.l2_decoder import MAGIC, POINTCLOUD_TYPE, _parse_l2_packet
 from tinman.oblog import ObLogReader
 
 sys.path.insert(0, str(Path(__file__).parent))
-from common import gravity_rotation  # noqa: E402
+from common import gravity_rotation, load_planemap  # noqa: E402
 
 MIN_AREA = 0.8  # m^2, planes used for calibration
 PER_PLANE = 4000  # points sampled per plane
@@ -117,14 +117,14 @@ def plane_residuals(X: np.ndarray, groups: list[np.ndarray]) -> np.ndarray:
     return np.concatenate(out)
 
 
-def associate(raw: Raw, x, R, valid, planes, labelled, rng):
+def associate(raw: Raw, x, R, valid, planes, plane_points, rng):
     """Raw point indices for each calibration plane, by distance to the plane and to
     that plane's labelled (downsampled) points."""
     X = transform(raw, x) @ R.T
     groups, ids = [], []
     for p in planes:
         n, d = np.array(p["normal"]), p["d"]
-        tree = cKDTree(labelled["points"][labelled["plane"] == p["id"]])
+        tree = cKDTree(plane_points(p["id"]))
         cand = np.where(valid & (np.abs(X @ n - d) < ASSOC))[0]
         cand = cand[tree.query(X[cand], distance_upper_bound=0.05)[0] < 0.05]
         if len(cand) < 200:
@@ -152,7 +152,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("udp", type=Path)
     ap.add_argument("session", type=Path)
-    ap.add_argument("planes_dir", type=Path)
+    ap.add_argument("model_json", type=Path)
+    ap.add_argument("points_npz", type=Path)
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--free", default=",".join(PARAMS), help="comma-separated parameters to fit")
     args = ap.parse_args()
@@ -164,10 +165,10 @@ def main() -> None:
     r0 = raw.cal["range_scale"] * (raw.raw_r + raw.cal["range_bias"])
     valid = (raw.raw_r >= 1) & (r0 > 0.3) & (r0 < 12)
 
-    meta = json.loads((args.planes_dir / "planes.json").read_text())
-    planes = [p for p in meta["planes"] if p["area_m2"] >= MIN_AREA]
-    labelled = np.load(args.planes_dir / "labelled.npz")
-    groups, ids = associate(raw, x0, R, valid, planes, labelled, rng)
+    all_planes, plane_points = load_planemap(args.model_json, args.points_npz)
+    planes = sorted((p for p in all_planes.values() if p["area_m2"] >= MIN_AREA),
+                    key=lambda p: -p["area_m2"])
+    groups, ids = associate(raw, x0, R, valid, planes, plane_points, rng)
     train = [i for i in range(len(groups)) if i % 2 == 0]
     test = [i for i in range(len(groups)) if i % 2 == 1]
     print(f"{len(groups)} planes ({sum(len(g) for g in groups):,} pts): "
@@ -210,14 +211,14 @@ def main() -> None:
         x = full(sol.x)
         print(f"iteration {it+1}: " + ", ".join(f"{k}={v:+.5f}" for k, v in zip(PARAMS, x)))
         if it == 0:
-            groups_new, ids_new = associate(raw, x, R, valid, planes, labelled, rng)
+            groups_new, ids_new = associate(raw, x, R, valid, planes, plane_points, rng)
             if ids_new == ids:
                 groups = groups_new
     after = report(x, "after ")
 
-    print(f"\n{'plane':>5} {'set':5} {'rms before':>10} {'after':>6} {'gap before':>10} {'after':>6}")
+    print(f"\n{'plane':>12} {'set':5} {'rms before':>10} {'after':>6} {'gap before':>10} {'after':>6}")
     for b, a in zip(before, after):
-        print(f"{b[0]:>5} {b[1]:5} {b[2]:>10.1f} {a[2]:>6.1f} {b[3]:>10.1f} {a[3]:>6.1f}")
+        print(f"{b[0]:>12} {b[1]:5} {b[2]:>10.1f} {a[2]:>6.1f} {b[3]:>10.1f} {a[3]:>6.1f}")
 
     deg = {"d_alpha_bias": np.degrees(x[0]), "d_beta": np.degrees(x[2]), "d_xi": np.degrees(x[3])}
     args.out_dir.mkdir(parents=True, exist_ok=True)

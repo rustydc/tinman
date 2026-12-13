@@ -16,13 +16,14 @@ import examples.udp_sensor  # noqa: F401
 from examples.l2_decoder import MAGIC, POINTCLOUD_TYPE, _parse_l2_packet, _transform_pointcloud
 from tinman.oblog import ObLogReader
 sys.path.insert(0, str(Path(__file__).parent))
-from common import gravity_rotation  # noqa: E402
+from common import gravity_rotation, load_planemap  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("udp", type=Path)
 ap.add_argument("session", type=Path)
-ap.add_argument("planes_dir", type=Path)
-ap.add_argument("plane_ids", nargs="*", type=int)
+ap.add_argument("model_json", type=Path)
+ap.add_argument("points_npz", type=Path)
+ap.add_argument("plane_ids", nargs="*")
 args = ap.parse_args()
 rows = []
 with ObLogReader(args.udp) as r:
@@ -54,12 +55,11 @@ print(f"{len(X):,} points, {int(pkt.max())+1} packets; angle_increment signs:", 
 print("points/packet", np.median(np.bincount(pkt.astype(int))), " alpha range deg",
       np.degrees([alpha.min(), alpha.max()]).round(1), " theta range deg", np.degrees([theta.min(), theta.max()]).round(1))
 
-J = {p["id"]: p for p in json.loads((args.planes_dir / "planes.json").read_text())["planes"]}
-L = np.load(args.planes_dir / "labelled.npz")
+J, plane_points = load_planemap(args.model_json, args.points_npz)
 ids = args.plane_ids or [p["id"] for p in sorted(J.values(), key=lambda p: -p["area_m2"])[:3]]
 for pid in ids:
     P = J[pid]; nrm, dd = np.array(P["normal"]), P["d"]
-    tree = cKDTree(L["points"][L["plane"] == pid])
+    tree = cKDTree(plane_points(pid))
     near = (np.abs(X @ nrm - dd) < 0.08) & (tree.query(X, distance_upper_bound=0.05)[0] < 0.05)
     res = X[near] @ nrm - dd
     print(f"\nplane {pid} ({P['kind']}, {P['area_m2']} m2): {near.sum():,} raw pts, residual std {res.std()*1000:.1f} mm")

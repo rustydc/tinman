@@ -7,16 +7,18 @@ The plane model these feed lives in the separate `planemap` repo.
 # 1. Export a stationary capture as a planemap session (points, intensities, gravity)
 PYTHONPATH=. uv run python tools/l2/export_session.py lidar-cap/udp.blog ../planemap/data/living-room.npz
 
-# 2. In planemap: extract planes and boundaries
-(cd ../planemap && uv run planemap run data/living-room.npz --out out/living-room)
+# 2. In planemap: import it into a model, then export planes + labelled points
+(cd ../planemap && uv run planemap import out/living-room.db data/living-room.npz \
+    && uv run planemap export out/living-room.db out/living-room.json --points out/living-room-points.npz)
 
 # 3. Diagnose scan-line misalignment against those planes
 PYTHONPATH=. uv run --with scipy python tools/l2/stripes.py lidar-cap/udp.blog \
-    ../planemap/data/living-room.npz ../planemap/out/living-room
+    ../planemap/data/living-room.npz ../planemap/out/living-room.json ../planemap/out/living-room-points.npz
 
 # 4. Fit calibration corrections (parked, see below)
 PYTHONPATH=. uv run --with scipy python tools/l2/calib.py lidar-cap/udp.blog \
-    ../planemap/data/living-room.npz ../planemap/out/living-room out/l2-calib --free d_alpha_bias
+    ../planemap/data/living-room.npz ../planemap/out/living-room.json \
+    ../planemap/out/living-room-points.npz out/l2-calib --free d_alpha_bias
 ```
 
 `export_session.py` decodes the raw `udp.blog` again rather than reading `pointclouds.blog`.

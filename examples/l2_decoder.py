@@ -38,6 +38,97 @@ _warned_packet_types: set[int] = set()
 
 
 # =============================================================================
+# Calibration (measured on this unit, Dec 2026; see tools/l2/)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class L2Calibration:
+    """Corrections applied to what the L2 reports. All were measured from captures.
+
+    clock_scale: the device clock runs at half speed (99 s of wall time reads as 49.5 s),
+        so stamps are doubled. `time_increment` is already in real seconds and is left alone:
+        a packet's 300 returns span about 2.3 ms, half the 4.6 ms between packets.
+    range_offset_m: every range reads long by a constant (fits give 0.11-0.14 m). A constant
+        offset keeps an ordinary room self-consistent; it shows as thin two-sided structures
+        (a beam, a partition) coming out too thin and as flat surfaces bowing.
+    imu_to_lidar_deg: rotation vector (degrees) taking IMU axes to lidar axes. The IMU sits
+        about 2 degrees off, mostly about z. Gyro, accelerometer and quaternion are all
+        re-expressed in the lidar frame.
+    drop_angle_glitch: while the unit is handled the slow axis now and then reports a
+        horizontal step about 7x too large for one revolution (~54 packets), which misplaces
+        whole scan lines by up to ~50 degrees. Those packets are dropped (tools/l2/export_scans.py
+        can repair them offline).
+    """
+
+    clock_scale: float = 2.0
+    range_offset_m: float = 0.11
+    imu_to_lidar_deg: tuple[float, float, float] = (-0.45, 0.6, -1.9)
+    drop_angle_glitch: bool = True
+    glitch_tol: float = 0.04
+
+    def imu_rotation(self) -> np.ndarray:
+        """3x3 matrix taking a vector in IMU axes to lidar axes."""
+        v = np.radians(np.asarray(self.imu_to_lidar_deg, dtype=np.float64))
+        angle = float(np.linalg.norm(v))
+        if angle < 1e-12:
+            return np.eye(3)
+        k = v / angle
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        return np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * (K @ K)
+
+    def imu_quaternion(self) -> np.ndarray:
+        """The same rotation as an [x, y, z, w] quaternion."""
+        v = np.radians(np.asarray(self.imu_to_lidar_deg, dtype=np.float64))
+        angle = float(np.linalg.norm(v))
+        if angle < 1e-12:
+            return np.array([0.0, 0.0, 0.0, 1.0])
+        return np.r_[v / angle * np.sin(angle / 2), np.cos(angle / 2)]
+
+
+L2_CALIBRATION = L2Calibration()
+L2_RAW = L2Calibration(clock_scale=1.0, range_offset_m=0.0, imu_to_lidar_deg=(0.0, 0.0, 0.0),
+                       drop_angle_glitch=False)
+
+
+class AngleGlitchFilter:
+    """Spots point-cloud packets whose horizontal step is off the unit's usual one.
+
+    The usual step is the median of recently accepted packets. The motor's speed does wander
+    by a few percent, so a run of rejected packets that agree with each other and sit near
+    the usual step is taken as the new normal (a glitch reads 1.16x or about 7x, never that).
+    """
+
+    def __init__(self, tol: float = 0.04, history: int = 201, relearn: int = 40):
+        self.tol = tol
+        self.history = history
+        self.relearn = relearn
+        self._steps: list[float] = []
+        self._rejected: list[float] = []
+        self.dropped = 0
+
+    def ok(self, h_angle_step: float) -> bool:
+        if len(self._steps) < 20:  # not enough to judge yet: accept and learn
+            self._steps.append(h_angle_step)
+            return True
+        nominal = float(np.median(self._steps))
+        if nominal != 0 and abs(h_angle_step / nominal - 1) > self.tol:
+            near = abs(h_angle_step / nominal - 1) < 0.10
+            self._rejected = (self._rejected + [h_angle_step]) if near else []
+            r = self._rejected
+            if len(r) >= self.relearn and (max(r) - min(r)) < 0.02 * abs(nominal):
+                self._steps, self._rejected = r[-self.history:], []  # the motor changed speed
+                return True
+            self.dropped += 1
+            return False
+        self._rejected = []
+        self._steps.append(h_angle_step)
+        if len(self._steps) > self.history:
+            del self._steps[0]
+        return True
+
+
+# =============================================================================
 # Parsed Packet Dataclasses
 # =============================================================================
 
@@ -158,6 +249,8 @@ async def l2_decoder(
     imu_count = 0
     decode_errors = 0
     crc_errors = 0
+    calib = L2_CALIBRATION
+    glitch = AngleGlitchFilter(calib.glitch_tol)
 
     async for udp_packet in input:
         try:
@@ -201,8 +294,11 @@ async def l2_decoder(
                         crc_errors += 1
                         continue
 
+                    if calib.drop_angle_glitch and not glitch.ok(parsed.h_angle_step):
+                        continue
+
                     # Extract and transform point cloud
-                    point_cloud = _transform_pointcloud(parsed)
+                    point_cloud = _transform_pointcloud(parsed, calib)
                     if point_cloud is not None:
                         await lidar_output.publish(point_cloud)
                         pointcloud_count += 1
@@ -222,13 +318,7 @@ async def l2_decoder(
                         continue
 
                     # Create IMU data
-                    imu_data = ImuData(
-                        timestamp_ns=parsed_imu.timestamp_ns,
-                        seq=parsed_imu.seq,
-                        quaternion=parsed_imu.quaternion,
-                        angular_velocity=parsed_imu.angular_velocity,
-                        linear_acceleration=parsed_imu.linear_acceleration,
-                    )
+                    imu_data = _calibrated_imu(parsed_imu, calib)
 
                     await imu_output.publish(imu_data)
                     imu_count += 1
@@ -257,12 +347,19 @@ async def l2_decoder(
 
     print(
         f"🔧 L2 decoder stopped: {pointcloud_count} point clouds, {imu_count} IMU, "
-        f"{decode_errors} errors, {crc_errors} CRC errors"
+        f"{decode_errors} errors, {crc_errors} CRC errors, {glitch.dropped} angle-glitch packets dropped"
     )
 
 
-def _transform_pointcloud(pkt: L2PointCloudPacket) -> PointCloud | None:
-    """Transform parsed packet data into a PointCloud (vectorized)."""
+def _transform_pointcloud(
+    pkt: L2PointCloudPacket, calib: L2Calibration | None = None
+) -> PointCloud | None:
+    """Transform parsed packet data into a PointCloud (vectorized).
+
+    With `calib`, the range offset and clock scale are applied; without it the packet is
+    taken as reported (offline tools that apply their own corrections rely on that).
+    """
+    calib = calib or L2_RAW
     point_num = len(pkt.ranges_mm)
     if point_num == 0:
         return None
@@ -285,7 +382,7 @@ def _transform_pointcloud(pkt: L2PointCloudPacket) -> PointCloud | None:
     # Vectorized range with masking for invalid points
     raw_r = pkt.ranges_mm.astype(np.float32)
     valid = raw_r >= 1
-    r = pkt.range_scale * (raw_r + pkt.range_bias)
+    r = pkt.range_scale * (raw_r + pkt.range_bias) - calib.range_offset_m
 
     # Vectorized trig
     sin_a = np.sin(alpha)
@@ -312,13 +409,33 @@ def _transform_pointcloud(pkt: L2PointCloudPacket) -> PointCloud | None:
     # Note: range_scale converts raw values to meters, so points are already in meters
     # ranges_mm is actually in raw units, convert to meters for the output
     return PointCloud(
-        timestamp_ns=pkt.timestamp_ns,
+        timestamp_ns=int(round(pkt.timestamp_ns * calib.clock_scale)),
         seq=pkt.seq,
         points=points,
         intensities=pkt.intensities,
         ranges=raw_r * pkt.range_scale,  # Convert to meters
         angles=theta,
         time_increment=pkt.time_increment,  # seconds between points
+    )
+
+
+def _calibrated_imu(pkt: "L2ImuPacket", calib: L2Calibration | None = None) -> ImuData:
+    """IMU sample with the device clock corrected and its axes turned to the lidar's."""
+    calib = calib or L2_RAW
+    R = calib.imu_rotation()
+    # body (IMU axes) -> world becomes body (lidar axes) -> world: q * C^-1
+    c = calib.imu_quaternion()
+    q = _quaternion_multiply(np.asarray(pkt.quaternion, dtype=np.float64), _quaternion_inverse(c))
+    return ImuData(
+        timestamp_ns=int(round(pkt.timestamp_ns * calib.clock_scale)),
+        seq=pkt.seq,
+        quaternion=q.astype(np.asarray(pkt.quaternion).dtype),
+        angular_velocity=(R @ np.asarray(pkt.angular_velocity, dtype=np.float64)).astype(
+            np.asarray(pkt.angular_velocity).dtype
+        ),
+        linear_acceleration=(R @ np.asarray(pkt.linear_acceleration, dtype=np.float64)).astype(
+            np.asarray(pkt.linear_acceleration).dtype
+        ),
     )
 
 
@@ -998,6 +1115,8 @@ async def l2_decoder_with_deskew(
     print("🔧 L2 decoder+deskew started")
 
     deskewer = PointCloudDeskewer()
+    calib = L2_CALIBRATION
+    glitch = AngleGlitchFilter(calib.glitch_tol)
     pointcloud_count = 0
     imu_count = 0
     deskewed_count = 0
@@ -1052,7 +1171,10 @@ async def l2_decoder_with_deskew(
                         crc_errors += 1
                         continue
 
-                    cloud = _transform_pointcloud(parsed)
+                    if calib.drop_angle_glitch and not glitch.ok(parsed.h_angle_step):
+                        continue
+
+                    cloud = _transform_pointcloud(parsed, calib)
                     if cloud is not None:
                         pending_clouds.append(cloud)
                         pointcloud_count += 1
@@ -1066,13 +1188,7 @@ async def l2_decoder_with_deskew(
                         crc_errors += 1
                         continue
 
-                    imu_data = ImuData(
-                        timestamp_ns=parsed_imu.timestamp_ns,
-                        seq=parsed_imu.seq,
-                        quaternion=parsed_imu.quaternion,
-                        angular_velocity=parsed_imu.angular_velocity,
-                        linear_acceleration=parsed_imu.linear_acceleration,
-                    )
+                    imu_data = _calibrated_imu(parsed_imu, calib)
 
                     # Feed to deskewer and also output
                     deskewer._add_imu(imu_data)

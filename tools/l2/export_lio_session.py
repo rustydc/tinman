@@ -21,7 +21,8 @@ import time
 
 import examples.udp_sensor  # noqa: F401  registers UdpPacketCodec
 import tinman.lio.node  # noqa: F401  registers the WorldPoints codec
-from examples.l2_decoder import (IMU_TYPE, MAGIC, POINTCLOUD_TYPE, ImuData, _parse_l2_imu_packet,
+from examples.l2_decoder import (IMU_TYPE, L2_CALIBRATION, L2_RAW, MAGIC, POINTCLOUD_TYPE,
+                                 AngleGlitchFilter, _calibrated_imu, _parse_l2_imu_packet,
                                  _parse_l2_packet, _transform_pointcloud)
 from tinman.lio.node import LioProcessor
 from tinman.oblog import ObLogReader
@@ -32,14 +33,24 @@ ap.add_argument("out", type=Path, help="session .npz to write")
 ap.add_argument("--max-residual", type=float, default=None,
                 help="drop points whose LIO point-to-plane residual exceeds this (m)")
 ap.add_argument("--skip", type=int, default=0, help="drop the first N scans (LIO settling)")
+ap.add_argument("--raw", action="store_true",
+                help="take the packets as the device reports them (no clock, range, IMU-axis or glitch correction)")
+ap.add_argument("--poses", type=Path, default=None,
+                help="also write the LIO pose after every scan: t (s since the first packet), x, y, z, qx, qy, qz, qw")
 args = ap.parse_args()
 
+
+
+POSES: list = []
 
 
 def from_udp(path: Path):
     """Decode L2 packets in arrival order and run LIO on them; yield WorldPoints."""
     lio = LioProcessor()
     t0, scans = time.time(), 0
+    calib = L2_RAW if args.raw else L2_CALIBRATION
+    glitch = AngleGlitchFilter(calib.glitch_tol)
+    first_ns = None
     with ObLogReader(path) as r:
         for _, u in r:
             data, off = u.data, 0
@@ -52,23 +63,30 @@ def from_udp(path: Path):
                 if ptype == IMU_TYPE:
                     q = _parse_l2_imu_packet(pkt)
                     if q is not None and q.crc_ok:
-                        lio.process_imu(ImuData(timestamp_ns=q.timestamp_ns, seq=q.seq,
-                                                quaternion=q.quaternion,
-                                                angular_velocity=q.angular_velocity,
-                                                linear_acceleration=q.linear_acceleration))
+                        imu = _calibrated_imu(q, calib)
+                        first_ns = imu.timestamp_ns if first_ns is None else first_ns
+                        lio.process_imu(imu)
                 elif ptype == POINTCLOUD_TYPE:
                     p = _parse_l2_packet(pkt)
                     if p is None or not p.crc_ok:
                         continue
-                    c = _transform_pointcloud(p)
+                    if calib.drop_angle_glitch and not glitch.ok(p.h_angle_step):
+                        continue
+                    c = _transform_pointcloud(p, calib)
                     if c is None:
                         continue
+                    first_ns = c.timestamp_ns if first_ns is None else first_ns
                     _, w = lio.process_pointcloud(c)
                     scans += 1
+                    if lio.eskf.initialized:
+                        st = lio.eskf.state
+                        POSES.append([(c.timestamp_ns - first_ns) / 1e9, *st.position, *st.orientation])
                     if scans % 2000 == 0:
                         print(f"  {scans} scans, {time.time() - t0:.0f}s", flush=True)
                     if w is not None:
                         yield w
+    if glitch.dropped:
+        print(f"  {glitch.dropped} angle-glitch packets dropped")
 
 
 def from_log(path: Path):
@@ -98,3 +116,6 @@ np.savez_compressed(args.out, points=P, intensities=I, origins=O,
                     gravity=np.array([0.0, 0.0, 9.81]))  # LIO world frame: z up
 print(f"{n} scans, {len(P):,} points; sensor moved within bbox {O.min(0).round(2)}..{O.max(0).round(2)}")
 print("points bbox", P.min(0).round(2), P.max(0).round(2))
+if args.poses is not None and POSES:
+    np.savetxt(args.poses, np.array(POSES), delimiter=",", fmt="%.7f")
+    print(f"{len(POSES)} poses -> {args.poses}")
